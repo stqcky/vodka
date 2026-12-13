@@ -91,6 +91,8 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
+mod dump;
+
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
 
@@ -1654,6 +1656,30 @@ pub(crate) fn present(
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     let flat = Blank::Depth.asked().then(|| blank(Blank::Depth, &inputs.copies.depth, inputs.depth_inverted)).flatten();
     let still = Blank::Vectors.asked().then(|| blank(Blank::Vectors, &inputs.copies.vectors, false)).flatten();
+    let mut dump = dump::this_frame(|| {
+        format!(
+            "render={}x{} picture={}x{} picture_format={} vectors_size={}x{} vectors_scale={} {} jitter={} {} \
+             reset={reset} depth_inverted={} vectors_jittered={} vectors_at_output={} planes={} {} fov={} \
+             frame_ms={frame_ms}\n",
+            inputs.render[0],
+            inputs.render[1],
+            size[0],
+            size[1],
+            format.0,
+            inputs.vectors_size[0],
+            inputs.vectors_size[1],
+            inputs.vectors_scale[0],
+            inputs.vectors_scale[1],
+            inputs.jitter[0],
+            inputs.jitter[1],
+            inputs.depth_inverted,
+            inputs.vectors_jittered,
+            inputs.vectors_at_output,
+            inputs.planes[0],
+            inputs.planes[1],
+            inputs.fov,
+        )
+    });
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
@@ -1726,10 +1752,17 @@ pub(crate) fn present(
                 list.ResourceBarrier(&to_show);
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            if let Some(dump) = &mut dump {
+                // The title's own inputs, whatever blank was given in their place.
+                dump.copy(list, "vectors", &inputs.copies.vectors, INPUT_REST);
+                dump.copy(list, "depth", &inputs.copies.depth, INPUT_REST);
+                dump.copy(list, "picture", &pictures.kept, PICTURE_REST);
+                dump.copy(list, "generated", &pictures.generated[0], PICTURE_REST);
+            }
         }
     });
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), flat, still)));
+    // What the list names, until it has run; the dump is written then.
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), flat, still, dump)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
