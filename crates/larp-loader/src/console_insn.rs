@@ -524,7 +524,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     }
     let (name, bit) = op.kind();
     if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
-        tracing::debug!(
+        // Info, not debug: on a CPU without these instructions (Intel's
+        // lack `monitorx`, `mwaitx` and SSE4a) each kind costs a trap every
+        // time it runs, which a release build's log should show.
+        tracing::info!(
             at = format_args!("{rip:#x}"),
             "console instruction: emulating {name}"
         );
@@ -532,7 +535,7 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let count = EMULATED.fetch_add(1, Relaxed) + 1;
     if count >= REPORT_FROM && count.is_power_of_two() {
         let (thunk_aligned, thunk_unaligned) = clzero_thunk_stats();
-        tracing::debug!(
+        tracing::info!(
             emulated = count,
             memory_queries = QUERIES.load(Relaxed),
             zeroed_mib = ZEROED.load(Relaxed) >> 20,
