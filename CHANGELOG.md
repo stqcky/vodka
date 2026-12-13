@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+- Fixed story characters' faces deforming and flickering on Radeon under Linux (Proton, vkd3d-proton, RADV): eyes rolling, brows jumping, mouths twisting or hanging open. Ported LarpCity's replacement for the facial animation graph shader `0aa7934094794dbf` ([larpcity/larp#110](https://github.com/larpcity/larp/issues/110)). The shader keeps each round's 16-bit results in group memory, so later rounds no longer read stale values from the typed UAV.
+
 ## 0.7.0 - Camera controls, background saves and experimental Radeon support
 
 ### Camera and launcher
@@ -377,7 +382,7 @@ Drop-in update over `v0.4.13` with **zero shader-cache or PSO-cache invalidation
 
 ## 0.4.12 — Black Textures Fix, PC Setup, Mods Folder
 
-- **Fewer black or flashing cars, faces, props and terrain on NVIDIA (#31, #36, #38):** ported LarpCity's fix (PR #2811) for an NVIDIA driver bug that hands some shaders an older draw's data, which got worse over a session and happens on every VRAM size. The shader cache is rebuilt once after updating.
+- **Fewer black or flashing cars, faces, props and terrain on NVIDIA (#31, #36, #38):** ported LarpCity's fix (PR #2811) for an NVIDIA driver bug that hands some shaders an older draw's data, which got worse over a session and happens on every VRAM size.
 - **New PC Setup page:** checks pagefile, NVIDIA shader cache profile, the GPU used on two-GPU PCs, hardware-accelerated GPU scheduling, driver, game files, controller remappers, overlays, RAM and disk, and the right settings for your VRAM (Series S; texture detail −2 on 6 GB cards). **Apply all recommended** fixes them in one go. Opens once on first start.
 - **Import saves from LarpCity:** PC Setup finds LarpCity saves (or a folder you pick) and copies them in, backing up your VODKA saves first.
 - **Mods folder:** `.dll` / `.asi` mods in `mods\` beside `vodka.exe` load before the game starts (ported from LarpCity; `.asi` files beside ViceHook are left to it; `LARP_NO_MODS=1` turns it off).
