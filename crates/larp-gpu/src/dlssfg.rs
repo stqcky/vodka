@@ -2419,8 +2419,16 @@ fn pacer() {
                 if mid_armed {
                     let step = p.interval / (each + 1);
                     if took < step / 2 {
-                        // A shallow queue (the CPU bound, a cap, a menu): the timer paces it.
-                        MIDFRAME_TARGET.store(0, Release);
+                        // A shallow queue at the present. LarpCity lets the timer pace
+                        // it then, but under a frame-rate cap the title sends the next
+                        // frame's lists early in its interval, and the title's picture,
+                        // sent at its time behind all of them, waits for the whole
+                        // frame's work (25 ms where the generated one took 2 ms on a
+                        // 7900 GRE): still put in midframe unless
+                        // `LARP_FG_MIDFRAME_SHALLOW=0`, the timer as the fallback.
+                        if !midframe_shallow() {
+                            MIDFRAME_TARGET.store(0, Release);
+                        }
                         for (at, _) in p.waiting.iter_mut() {
                             *at += took;
                         }
@@ -2529,6 +2537,14 @@ fn midframe_on(host: &Host) -> bool {
         tracing::info!(amd, "frame generation: midframe pacing {state} ({why}; a Radeon card: {amd})");
         on
     })
+}
+
+/// Whether midframe pacing stays armed when the first generated picture was
+/// made in under half a step (`LARP_FG_MIDFRAME_SHALLOW`, on unless `0`;
+/// LarpCity's is off).
+fn midframe_shallow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FG_MIDFRAME_SHALLOW").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Midframe pacing from `LARP_FG_MIDFRAME` (`asked`: on or off wins) and,
