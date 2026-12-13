@@ -67,6 +67,20 @@ for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_
     mapped=$(wine_path "$path")
     export "$key=$mapped"
 done
+# The log: vodka writes it (LARP_LOG_FILE) and this wrapper streams it
+# here, since Proton shows the process's own output in a console window.
+# LARP_LOG_FILE= (empty) turns the file off; a Windows path is kept as is.
+log=
+if [[ -z ${LARP_LOG_FILE+set} ]]; then
+    log=$data/vodka.log
+elif [[ $LARP_LOG_FILE == /* ]]; then
+    log=$(linux_path "$LARP_LOG_FILE")
+    extra_paths+=("$(dirname -- "$log")")
+fi
+if [[ -n $log ]]; then
+    LARP_LOG_FILE=$(wine_path "$log")
+    export LARP_LOG_FILE
+fi
 export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
 # Radeon: prefer Mesa's RADV when several AMD Vulkan drivers are installed.
 # Other GPUs ignore this variable.
@@ -97,10 +111,25 @@ if ((print_env)); then
     if [[ $runner == proton ]]; then printf 'PROTONPATH=%s\n' "$PROTONPATH"; fi
     if [[ -n ${LARP_FSR_PATH:-} ]]; then printf 'LARP_FSR_PATH=%s\n' "$LARP_FSR_PATH"; fi
     if [[ -n ${RADV_EXPERIMENTAL:-} ]]; then printf 'RADV_EXPERIMENTAL=%s\n' "$RADV_EXPERIMENTAL"; fi
+    if [[ -n ${LARP_LOG_FILE:-} ]]; then printf 'LARP_LOG_FILE=%s\n' "$LARP_LOG_FILE"; fi
     printf '%q ' "${cmd[@]}"
     printf '\n'
     exit 0
 fi
 mkdir -p -- "$data" "$cache" "$WINEPREFIX"
 cd -- "$data"
-exec "${cmd[@]}"
+if [[ -z $log || ${LARP_LOG_TAIL:-1} == 0 ]]; then
+    exec "${cmd[@]}"
+fi
+mkdir -p -- "$(dirname -- "$log")"
+: > "$log"
+tail -n +1 -F -- "$log" 2>/dev/null &
+tail_pid=$!
+rc=0
+"${cmd[@]}" || rc=$?
+# Let tail print the last lines before it stops.
+sleep 1
+kill "$tail_pid" 2>/dev/null || true
+wait "$tail_pid" 2>/dev/null || true
+printf 'vodka log: %s\n' "$log" >&2
+exit "$rc"

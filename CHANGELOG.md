@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Logs
+- `LARP_LOG_FILE=<path>` writes the log to a file as well as the console. On Linux, `linux/run.sh` writes `vodka.log` in the saves folder by default and streams it to the terminal, because Proton shows the game's output in a separate console window.
+
 ### Performance
 - On processors without the console's AMD-only instructions (every Intel CPU): `monitorx`/`mwaitx` spin-wait sites are patched in place the first time they fault, and each `insertq` with immediates becomes a call to a native SSE2 thunk. Before, every execution trapped and was emulated, which cost about 11 µs each, against about 4 ns through the thunk. Ported from LarpCity (11b82f72, db509d57 and the `insertq` thunk). `LARP_PATCH_WAITS=0` and `LARP_PATCH_INSERTQ=0` go back to emulating every execution. The log lists the patched sites (`console instructions … wait_sites_patched=`, `insertq calls a native thunk`).
 - Cards with 14 GiB or more of VRAM commit streamed geometry buffers whole instead of tile-mapping them, avoiding `UpdateTileMappings` stalls behind the copy queue (LarpCity #5499). `LARP_GEOMETRY_WHOLE=0` keeps tile mapping.

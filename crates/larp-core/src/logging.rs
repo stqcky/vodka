@@ -6,6 +6,11 @@
 //! feature can log every level and by default logs the layer's own debug
 //! lines too.
 //!
+//! Lines go to standard error and, with `LARP_LOG_FILE=<path>`, also to
+//! that file (created anew each run, no colour codes): under Proton the
+//! standard error of the process is a Wine console window, not the
+//! terminal that started it.
+//!
 //! # Levels
 //!
 //! - `error`: something failed and has consequences the layer cannot
@@ -66,6 +71,13 @@ pub fn init() {
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    let (file, file_error) = match std::env::var_os("LARP_LOG_FILE").filter(|p| !p.is_empty()) {
+        None => (None, None),
+        Some(path) => match std::fs::File::create(&path) {
+            Ok(f) => (Some(f), None),
+            Err(e) => (None, Some(format!("{}: {e}", path.to_string_lossy()))),
+        },
+    };
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
@@ -74,5 +86,16 @@ pub fn init() {
                 .with_target(true)
                 .with_writer(std::io::stderr),
         )
+        .with(file.map(|f| {
+            // Each line is written whole as it comes (no buffer), so the
+            // file holds everything up to a crash.
+            tracing_subscriber::fmt::layer()
+                .with_target(true)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(f))
+        }))
         .try_init();
+    if let Some(error) = file_error {
+        tracing::warn!("log file: LARP_LOG_FILE could not be created, logging to standard error only: {error}");
+    }
 }

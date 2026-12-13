@@ -97,6 +97,12 @@ LARP_RADV_TRANSFER_QUEUE=1 RADV_EXPERIMENTAL=bvh4 bash "$run" --print-env "$game
     grep -Fxq 'RADV_EXPERIMENTAL=bvh4,transfer_queue'
 LARP_RADV_TRANSFER_QUEUE=1 RADV_EXPERIMENTAL=transfer_queue bash "$run" --print-env "$game" |
     grep -Fxq 'RADV_EXPERIMENTAL=transfer_queue'
+# The log file defaults to the saves folder; empty turns it off; a Linux
+# path is mapped like the others.
+grep -Fxq "LARP_LOG_FILE=Z:${LARP_LINUX_DATA//\//\\}\\vodka.log" "$scratch/env"
+if LARP_LOG_FILE='' bash "$run" --print-env "$game" | grep -q '^LARP_LOG_FILE='; then exit 1; fi
+LARP_LOG_FILE="$scratch/logs/run.log" bash "$run" --print-env "$game" |
+    grep -Fxq "LARP_LOG_FILE=Z:${scratch//\//\\}\\logs\\run.log"
 reject 'Do not forward --execute' bash "$run" --dry-run "$game" -- --console series-s --execute
 reject 'Do not forward --execute' bash "$run" --dry-run "$game" -- --execute=true
 reject 'missing or unreadable' bash "$run" "$scratch/absent"
@@ -117,8 +123,11 @@ grep -Fxq "$LARP_LINUX_DATA" "$RECORD.env"
 grep -Fxq 'test=n;d3dcompiler_47=n' "$RECORD.env"
 grep -Fq '/existing' "$RECORD.env"
 rc=0
-STATUS=17 LARP_GAME_EXE="$game" bash "$run" || rc=$?
+STATUS=17 LARP_GAME_EXE="$game" bash "$run" 2> "$scratch/stderr" || rc=$?
 [[ $rc == 17 ]]
+# The wrapper made the log file, streamed it and named it.
+[[ -f $LARP_LINUX_DATA/vodka.log ]]
+grep -Fxq "vodka log: $LARP_LINUX_DATA/vodka.log" "$scratch/stderr"
 mapfile -d '' -t args < "$RECORD"
 [[ ${#args[@]} == 4 && ${args[3]} == --execute ]]
 
