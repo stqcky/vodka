@@ -45,6 +45,24 @@ const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
+/// `FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW`: the generated pictures show
+/// the runtime's inputs and intermediate fields instead of the scene.
+const DEBUG_VIEW: u32 = 1 << 2;
+
+/// The flags of a configuration and a preparation: `LARP_FSR_FG_DEBUG_VIEW=1`
+/// adds [`DEBUG_VIEW`], to see which input of the runtime a mark in the
+/// generated pictures comes from (motion vectors, depth, disocclusion).
+fn dispatch_flags() -> u32 {
+    static VIEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let view = *VIEW.get_or_init(|| {
+        let on = std::env::var("LARP_FSR_FG_DEBUG_VIEW").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("FSR frame generation: the debug view is drawn in the generated pictures (LARP_FSR_FG_DEBUG_VIEW=1)");
+        }
+        on
+    });
+    NO_SWAP_CHAIN | if view { DEBUG_VIEW } else { 0 }
+}
 
 /// `FFX_FRAMEGENERATION_VERSION`: the headers these descriptions are from
 /// (4.0.2).
@@ -388,7 +406,7 @@ impl Context {
             enabled: true,
             allow_async: false,
             hudless: Resource::NONE,
-            flags: NO_SWAP_CHAIN,
+            flags: dispatch_flags(),
             only_generated: false,
             rect,
             frame,
@@ -402,7 +420,7 @@ impl Context {
         let prepare = Prepare {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION_PREPARE_V2),
             frame,
-            flags: NO_SWAP_CHAIN,
+            flags: dispatch_flags(),
             list: list.as_raw(),
             render: f.render,
             jitter: f.jitter,
