@@ -65,6 +65,8 @@ bash linux/build.sh --check-deps
 bash linux/build.sh
 ```
 
+With [devenv](https://devenv.sh), `devenv shell` (or direnv with the included `.envrc`) provides these tools, rustup and ShellCheck. On first entry it installs the Rust toolchain from `rust-toolchain.toml` with the `x86_64-pc-windows-msvc` target. The shell adds `vodka-build`, `vodka-setup`, `vodka-run` and `vodka-check`, which wrap the scripts in `linux/`. `vodka-check` lints and tests them. Based on LarpCity's devenv setup.
+
 The dependency check reports the required Rust toolchain and target if missing. The executable goes to `target/x86_64-pc-windows-msvc/release/vodka.exe`. Keep the same `CARGO_TARGET_DIR` if you override the Cargo output path. The build always puts compiled shaders in `target/shader-replace/`. Run the same setup and launch commands from the checkout root. Run `bash linux/tests/launcher.sh` for offline wrapper tests.
 
 Thanks to [XiRIseven](https://github.com/skuza-oss/vodka/pull/204) for the Proton launch flow, compiler source, Opus cross-build fixes and NVIDIA testing, [LarpCity](https://github.com/larpcity/larp) for the original Linux scripts, portastorta for independent build testing and theolindqvistcode for the Wine GPU and shader investigations ([#745](https://github.com/skuza-oss/vodka/pull/745), [#746](https://github.com/skuza-oss/vodka/pull/746)).

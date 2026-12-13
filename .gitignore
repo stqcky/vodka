@@ -33,3 +33,9 @@ node_modules/
 /logs/
 /saves/
 /storage/
+
+# Local devenv / direnv state
+.devenv*
+.direnv/
+devenv.local.nix
+devenv.local.yaml
