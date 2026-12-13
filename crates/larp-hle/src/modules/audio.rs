@@ -398,11 +398,19 @@ fn tuning() -> &'static Tuning {
         };
         Tuning {
             priority: enabled("LARP_AUDIO_PRIORITY"),
-            lead_ms: millis("LARP_AUDIO_BUFFER_MS", 60, 500),
+            // Under Wine the decoders run at normal priority whatever they ask
+            // for (no real-time path, MMCSS a stub), so they get a longer lead.
+            lead_ms: millis("LARP_AUDIO_BUFFER_MS", if on_wine() { 120 } else { 60 }, 500),
             hold: Duration::from_millis(u64::from(millis("LARP_XMA_HOLD_MS", 50, 1000))),
             refill: enabled("LARP_XMA_REFILL"),
         }
     })
+}
+
+/// Whether this process runs under Wine (Proton): its ntdll has `wine_get_version`.
+fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| crate::host::function("ntdll.dll", "wine_get_version").is_some())
 }
 
 /// Requests time-critical priority and MMCSS Pro Audio for the calling thread.
@@ -551,16 +559,13 @@ impl Xma {
 /// `m`'s guard for a command of the title's; a diagnostics build keeps the
 /// longest wait for one (the report's line).
 fn lock_for_command<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    #[cfg(feature = "diagnostics")]
     let at = Instant::now();
     let guard = lock(m);
-    #[cfg(feature = "diagnostics")]
     count::WAIT_US.fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
     guard
 }
 
-/// Counts for the diagnostics report's line.
-#[cfg(feature = "diagnostics")]
+/// Counts for the decoder's line every 10 s (`LARP_AUDIO_STATS=0` for none).
 mod count {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -579,8 +584,8 @@ mod count {
     pub(super) static ACTIVE: [AtomicU64; super::XMA_WORKERS] =
         [const { AtomicU64::new(0) }; super::XMA_WORKERS];
 
-    /// The report's line (`larp_gpu::on_report`); none while no context is
-    /// enabled and no command came.
+    /// The line, from the first decoder worker every 10 s; none while no
+    /// context is enabled and no command came.
     pub(super) fn report() {
         let [enables, disables, reads, drained, wait, pass, rest] =
             [&ENABLES, &DISABLES, &READS, &DRAINED, &WAIT_US, &PASS_US, &REST_US].map(|n| n.swap(0, Relaxed));
@@ -588,12 +593,15 @@ mod count {
         if active + enables + disables + reads == 0 {
             return;
         }
-        tracing::debug!(
-            "XMA since the last line: {active} contexts enabled at the decoder's last pass; the title's commands: \
-             {enables} enables, {disables} disables, {reads} reads, the longest wait of one for a context's lock \
-             {wait} us; {drained} reads left a ring empty whose context had input (the title took all that was \
-             decoded); the decoder's longest pass {pass} us, its longest rest between passes with contexts enabled \
-             {rest} us (2000 asked)"
+        tracing::info!(
+            drained,
+            rest_us = rest,
+            pass_us = pass,
+            "XMA audio, the last 10 s: {drained} of the title's {reads} reads emptied a voice whose input was not \
+             used up (it took all that was decoded: the decoders fell behind, heard as crackle); the decoders' \
+             longest rest between passes {rest} us (2000 asked: much longer means they waited for the CPU), their \
+             longest pass {pass} us; {active} voices playing at the last pass, {enables} started, {disables} \
+             stopped; the longest wait of a read for a voice's lock {wait} us"
         );
     }
 }
@@ -665,7 +673,6 @@ impl Xma {
         *voice = Some(Voice::new(buffers, skip));
         *lock(&slot.ring) = Taken::default();
         drop(voice);
-        #[cfg(feature = "diagnostics")]
         count::ENABLES.fetch_add(1, Ordering::Relaxed);
         wake_decoder_slot(index);
     }
@@ -679,7 +686,6 @@ impl Xma {
             let mut voice = lock_for_command(&slot.voice);
             (voice.take(), *lock(&slot.ring))
         };
-        #[cfg(feature = "diagnostics")]
         count::DISABLES.fetch_add(1, Ordering::Relaxed);
         let Some(voice) = voice else {
             return;
@@ -745,7 +751,6 @@ impl Xma {
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
-        #[cfg(feature = "diagnostics")]
         {
             count::READS.fetch_add(1, Ordering::Relaxed);
             // Empty (writable, and the write block at the read block) before the input ran out.
@@ -791,7 +796,6 @@ impl Xma {
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "XMA decoding: a slow pass");
         }
-        #[cfg(feature = "diagnostics")]
         {
             count::PASS_US.fetch_max(took.as_micros() as u64, Ordering::Relaxed);
             count::ACTIVE[worker].store(u64::from(active), Ordering::Relaxed);
@@ -1052,19 +1056,20 @@ fn wake_decoder_slot(index: u32) {
                     if tuning().priority {
                         raise_for_audio();
                     }
-                    #[cfg(feature = "diagnostics")]
-                    if worker == 0 {
-                        larp_gpu::on_report(count::report);
-                    }
+                    let stats = worker == 0
+                        && !std::env::var("LARP_AUDIO_STATS").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+                    let mut said = Instant::now();
                     let mut busy = Vec::new();
                     loop {
-                        let _active = xma().pump_partition(&mut busy, worker, workers);
-                        #[cfg(feature = "diagnostics")]
+                        let active = xma().pump_partition(&mut busy, worker, workers);
+                        if stats && said.elapsed() >= Duration::from_secs(10) {
+                            said = Instant::now();
+                            count::report();
+                        }
                         let rested = Instant::now();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
                         std::thread::park_timeout(Duration::from_millis(2));
-                        #[cfg(feature = "diagnostics")]
-                        if _active > 0 {
+                        if active > 0 {
                             count::REST_US.fetch_max(rested.elapsed().as_micros() as u64, Ordering::Relaxed);
                         }
                     }

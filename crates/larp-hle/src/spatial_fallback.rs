@@ -187,6 +187,11 @@ unsafe extern "system" fn hook_spatial_init(
             device_changed,
             "audio: the title set up its spatial output on the selected endpoint (no fallback)"
         );
+        #[cfg(windows)]
+        // SAFETY: the title's IMMDevice, alive for this call.
+        unsafe {
+            win_probe::log_device_period(device)
+        };
         return ret;
     }
 
@@ -256,7 +261,7 @@ mod win_probe {
 
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
-        DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient,
+        DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient,
         MMDeviceEnumerator, eRender,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
@@ -280,6 +285,36 @@ mod win_probe {
         fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
         pid: 0,
     };
+
+    /// Logs the endpoint's default and minimum period: how much audio the
+    /// title's mixer writes each time it is woken. Windows gives 10 ms;
+    /// Wine's PulseAudio driver ten times the server's smallest request (about
+    /// 53 ms under PipeWire's defaults), which a mixer starved of CPU time
+    /// must still fill in one go.
+    ///
+    /// # Safety
+    /// `device` is a valid `IMMDevice` pointer for the duration of the call.
+    pub(super) unsafe fn log_device_period(device: *mut c_void) {
+        // SAFETY: the caller's live interface pointer.
+        let Some(device) = (unsafe { IMMDevice::from_raw_borrowed(&device) }) else {
+            return;
+        };
+        let (mut default, mut minimum) = (0i64, 0i64);
+        // SAFETY: a fresh audio client, asked only for its periods (no stream is made).
+        let got = unsafe {
+            device
+                .Activate::<IAudioClient>(CLSCTX_ALL, None)
+                .and_then(|client| client.GetDevicePeriod(Some(&mut default), Some(&mut minimum)))
+        };
+        match got {
+            Ok(()) => tracing::info!(
+                default_ms = default as f64 / 10_000.0,
+                minimum_ms = minimum as f64 / 10_000.0,
+                "audio: the output endpoint's period (how much the title's mixer writes each time it is woken)"
+            ),
+            Err(e) => tracing::info!(error = %e, "audio: the output endpoint's period could not be asked"),
+        }
+    }
 
     struct DeviceProbe {
         id: Option<String>,
