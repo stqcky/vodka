@@ -92,6 +92,7 @@ use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
 mod dump;
+mod taper;
 
 use crate::host::{Host, HostList, transition};
 use crate::object::This;
@@ -1656,6 +1657,7 @@ pub(crate) fn present(
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     let flat = Blank::Depth.asked().then(|| blank(Blank::Depth, &inputs.copies.depth, inputs.depth_inverted)).flatten();
     let still = Blank::Vectors.asked().then(|| blank(Blank::Vectors, &inputs.copies.vectors, false)).flatten();
+    let mut eased = (still.is_none() && taper::on()).then(|| taper::eased_for(&inputs.copies.vectors)).flatten();
     let mut dump = dump::this_frame(|| {
         format!(
             "render={}x{} picture={}x{} picture_format={} vectors_size={}x{} vectors_scale={} {} jitter={} {} \
@@ -1723,10 +1725,21 @@ pub(crate) fn present(
                     // with the frame's other textures below.
                     blank.record(list);
                 }
+                // SAFETY: as above; the eased vectors too, and our copy of
+                // the title's with the frame's inputs.
+                if let Some(e) = &eased
+                    && !e.record(list, &inputs.copies.vectors, inputs.vectors_size, inputs.vectors_scale)
+                {
+                    eased = None;
+                }
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
                     depth: flat.as_ref().map_or(&inputs.copies.depth, |f| &f.texture),
-                    vectors: still.as_ref().map_or(&inputs.copies.vectors, |v| &v.texture),
+                    vectors: match (&still, &eased) {
+                        (Some(v), _) => &v.texture,
+                        (None, Some(e)) => e.texture(),
+                        (None, None) => &inputs.copies.vectors,
+                    },
                     picture: &pictures.kept,
                     output: &pictures.generated[0],
                     size,
@@ -1762,7 +1775,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run; the dump is written then.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), flat, still, dump)));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), flat, still, eased, dump)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
