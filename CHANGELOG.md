@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Performance
+- On processors without the console's AMD-only instructions (every Intel CPU): `monitorx`/`mwaitx` spin-wait sites are patched in place the first time they fault, and each `insertq` with immediates becomes a call to a native SSE2 thunk. Before, every execution trapped and was emulated, which cost about 11 µs each, against about 4 ns through the thunk. Ported from LarpCity (11b82f72, db509d57 and the `insertq` thunk). `LARP_PATCH_WAITS=0` and `LARP_PATCH_INSERTQ=0` go back to emulating every execution. The log lists the patched sites (`console instructions … wait_sites_patched=`, `insertq calls a native thunk`).
+- Cards with 14 GiB or more of VRAM commit streamed geometry buffers whole instead of tile-mapping them, avoiding `UpdateTileMappings` stalls behind the copy queue (LarpCity #5499). `LARP_GEOMETRY_WHOLE=0` keeps tile mapping.
+- The swap chain has three buffers instead of two, so frame generation's presents no longer wait for a free buffer under the present lock (from larp-amd and vodka-rdna). Set `LARP_SWAP_BUFFERS=2` to restore the old count, or 4.
+- Up to 512 host command lists stay in flight before the submitting thread waits, instead of 256 (from larp-amd). `LARP_LATE_MOST=<n>` (64 or more) sets it.
+- The per-frame pass over the heap's buffer views no longer names the slots it just made for the next pass to look at again (from larp-amd). `LARP_PASS_ECHO=1` restores the old behaviour.
+- A loaded texture level is read from upload memory after the mip lock is let go (LarpCity #4448).
+- D3D12MA's TLSF search rejects a full heap at once (VulkanMemoryAllocator fix for its issue #343).
+- Four compute replacement shaders run in 32-lane waves on Radeon, as on NVIDIA (from freaky-larp).
+- Linux: `LARP_RADV_TRANSFER_QUEUE=1` adds `transfer_queue` to `RADV_EXPERIMENTAL` (LarpCity #498).
+
 ### Fixes
 - Fixed story characters' faces deforming and flickering on Radeon under Linux (Proton, vkd3d-proton, RADV): eyes rolling, brows jumping, mouths twisting or hanging open. Ported LarpCity's replacement for the facial animation graph shader `0aa7934094794dbf` ([larpcity/larp#110](https://github.com/larpcity/larp/issues/110)). The shader keeps each round's 16-bit results in group memory, so later rounds no longer read stale values from the typed UAV.
 
