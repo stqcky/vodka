@@ -91,6 +91,12 @@ env -u PROTONPATH bash "$run" --print-env --config > "$scratch/discovered"
 grep -Fxq "PROTONPATH=$steam/compatibilitytools.d/GE-Proton11-17" "$scratch/discovered"
 bash "$run" --print-env "$game" > "$scratch/env"
 grep -Fq 'LARP_SHADER_REPLACE=Z:' "$scratch/env"
+if grep -q '^RADV_EXPERIMENTAL=' "$scratch/env"; then exit 1; fi
+LARP_RADV_TRANSFER_QUEUE=1 bash "$run" --print-env "$game" | grep -Fxq 'RADV_EXPERIMENTAL=transfer_queue'
+LARP_RADV_TRANSFER_QUEUE=1 RADV_EXPERIMENTAL=bvh4 bash "$run" --print-env "$game" |
+    grep -Fxq 'RADV_EXPERIMENTAL=bvh4,transfer_queue'
+LARP_RADV_TRANSFER_QUEUE=1 RADV_EXPERIMENTAL=transfer_queue bash "$run" --print-env "$game" |
+    grep -Fxq 'RADV_EXPERIMENTAL=transfer_queue'
 reject 'Do not forward --execute' bash "$run" --dry-run "$game" -- --console series-s --execute
 reject 'Do not forward --execute' bash "$run" --dry-run "$game" -- --execute=true
 reject 'missing or unreadable' bash "$run" "$scratch/absent"

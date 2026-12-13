@@ -68,6 +68,18 @@ for key in LARP_FSR_PATH LARP_DLSS_PATH LARP_STREAMLINE_DIR LARP_XESS_PATH LARP_
     export "$key=$mapped"
 done
 export VKD3D_CONFIG=${VKD3D_CONFIG-pipeline_library_app_cache}
+# Radeon: prefer Mesa's RADV when several AMD Vulkan drivers are installed.
+# Other GPUs ignore this variable.
+export AMD_VULKAN_ICD=${AMD_VULKAN_ICD:-RADV}
+# Opt-in: give vkd3d-proton's copy queue a real RADV transfer queue
+# (LarpCity #498 reported about half the frame time on an RX 7900 XTX).
+if [[ ${LARP_RADV_TRANSFER_QUEUE:-0} == 1 ]]; then
+    case ",${RADV_EXPERIMENTAL:-}," in
+        *,transfer_queue,*) ;;
+        ,,) export RADV_EXPERIMENTAL=transfer_queue ;;
+        *) export RADV_EXPERIMENTAL="$RADV_EXPERIMENTAL,transfer_queue" ;;
+    esac
+fi
 if [[ $runner == proton ]]; then
     export STEAM_COMPAT_INSTALL_PATH=${STEAM_COMPAT_INSTALL_PATH:-$bin}
     expose_paths "$bin" "$shaders" "$data" "$cache" "$WINEPREFIX" "${extra_paths[@]}"
@@ -84,6 +96,7 @@ if ((print_env)); then
         "$runner" "$WINEPREFIX" "$LARP_DATA_DIR" "$LARP_CACHE_DIR" "$LARP_SHADER_REPLACE"
     if [[ $runner == proton ]]; then printf 'PROTONPATH=%s\n' "$PROTONPATH"; fi
     if [[ -n ${LARP_FSR_PATH:-} ]]; then printf 'LARP_FSR_PATH=%s\n' "$LARP_FSR_PATH"; fi
+    if [[ -n ${RADV_EXPERIMENTAL:-} ]]; then printf 'RADV_EXPERIMENTAL=%s\n' "$RADV_EXPERIMENTAL"; fi
     printf '%q ' "${cmd[@]}"
     printf '\n'
     exit 0
