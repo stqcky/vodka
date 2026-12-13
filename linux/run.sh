@@ -94,6 +94,19 @@ if [[ ${LARP_RADV_TRANSFER_QUEUE:-0} == 1 ]]; then
         *) export RADV_EXPERIMENTAL="$RADV_EXPERIMENTAL,transfer_queue" ;;
     esac
 fi
+# Radeon with Resizable BAR (Smart Access Memory): RADV then puts command
+# buffers in the card's memory, and vkd3d-proton's command allocators keep
+# them at the largest size they reached. The layer's large frames grew that
+# to 6-7 GB in under an hour, past a 16 GB card's budget, and the frame rate
+# fell to about 11 fps. `nosam` keeps them in the PC's memory (same frame rate
+# measured). LARP_RADV_SAM=1 leaves RADV's choice.
+if [[ ${LARP_RADV_SAM:-0} != 1 ]]; then
+    case ",${RADV_PERFTEST:-}," in
+        *,nosam,*) ;;
+        ,,) export RADV_PERFTEST=nosam ;;
+        *) export RADV_PERFTEST="$RADV_PERFTEST,nosam" ;;
+    esac
+fi
 if [[ $runner == proton ]]; then
     export STEAM_COMPAT_INSTALL_PATH=${STEAM_COMPAT_INSTALL_PATH:-$bin}
     expose_paths "$bin" "$shaders" "$data" "$cache" "$WINEPREFIX" "${extra_paths[@]}"
@@ -111,6 +124,7 @@ if ((print_env)); then
     if [[ $runner == proton ]]; then printf 'PROTONPATH=%s\n' "$PROTONPATH"; fi
     if [[ -n ${LARP_FSR_PATH:-} ]]; then printf 'LARP_FSR_PATH=%s\n' "$LARP_FSR_PATH"; fi
     if [[ -n ${RADV_EXPERIMENTAL:-} ]]; then printf 'RADV_EXPERIMENTAL=%s\n' "$RADV_EXPERIMENTAL"; fi
+    if [[ -n ${RADV_PERFTEST:-} ]]; then printf 'RADV_PERFTEST=%s\n' "$RADV_PERFTEST"; fi
     if [[ -n ${LARP_LOG_FILE:-} ]]; then printf 'LARP_LOG_FILE=%s\n' "$LARP_LOG_FILE"; fi
     printf '%q ' "${cmd[@]}"
     printf '\n'
