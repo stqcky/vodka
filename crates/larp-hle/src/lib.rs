@@ -25,6 +25,9 @@ pub mod settings;
 // default endpoint refuses it, which otherwise leaves the game silent.
 pub mod spatial_fallback;
 pub mod vehicle;
+// Ported from larpcity/larp 9dfdfee8 (the stuck weather), with PengVIn #1209's in-place schedule
+// fixes by way of VIctory-xmem def1129 (`weather/schedule.rs`).
+pub mod weather;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
