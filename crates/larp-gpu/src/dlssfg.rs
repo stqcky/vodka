@@ -646,58 +646,78 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     Some(made)
 }
 
-/// `LARP_FSR_FG_FLAT_DEPTH=1`: a test, not a fix. FSR frame generation is
-/// given a depth of the far plane everywhere in place of the title's, so
-/// none of the marks it draws can come from the depth: no disocclusion
-/// found from it and no surface put in front of another by it. Where a
-/// mark in the generated pictures goes away with this on, it came from the
-/// title's depth.
-fn flat_depth_asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| {
-        let on = std::env::var("LARP_FSR_FG_FLAT_DEPTH").is_ok_and(|v| v.trim() == "1");
-        if on {
-            tracing::warn!(
-                "FSR frame generation: given a flat depth (the far plane everywhere) in place of the title's \
-                 (LARP_FSR_FG_FLAT_DEPTH=1); a test, expect the car and what is near to smear more"
-            );
-        }
-        on
-    })
+/// `LARP_FSR_FG_FLAT_DEPTH=1` and `LARP_FSR_FG_ZERO_VECTORS=1`: tests, not
+/// fixes. FSR frame generation is given a depth of the far plane
+/// everywhere, or no motion anywhere, in place of the title's, so that a
+/// mark in the generated pictures that goes away with one on came from that
+/// input of the title's.
+#[derive(Clone, Copy)]
+enum Blank {
+    Depth,
+    Vectors,
 }
 
-/// A texture of the far plane, and the upload buffer it is copied from on
-/// each list that uses it (a copy of a few MB, as cheap as keeping state).
-struct FlatDepth {
+impl Blank {
+    fn asked(self) -> bool {
+        static ASKED: [OnceLock<bool>; 2] = [OnceLock::new(), OnceLock::new()];
+        *ASKED[self as usize].get_or_init(|| {
+            let (name, what) = match self {
+                Blank::Depth => ("LARP_FSR_FG_FLAT_DEPTH", "a flat depth (the far plane everywhere)"),
+                Blank::Vectors => ("LARP_FSR_FG_ZERO_VECTORS", "motion vectors of no motion"),
+            };
+            let on = std::env::var(name).is_ok_and(|v| v.trim() == "1");
+            if on {
+                tracing::warn!(
+                    "FSR frame generation: given {what} in place of the title's ({name}=1); a test, expect more \
+                     smearing of what moves"
+                );
+            }
+            on
+        })
+    }
+}
+
+/// A texture of one repeated 32-bit pattern, and the upload buffer it is
+/// copied from on each list that uses it (a copy of a few MB, as cheap as
+/// keeping state).
+struct ConstTexture {
     texture: ID3D12Resource,
     upload: ID3D12Resource,
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    made_for: (u32, u32, bool),
+    made_for: (u64, u32, i32, u32),
 }
 
-static FLAT_DEPTH: Mutex<Option<Arc<FlatDepth>>> = Mutex::new(None);
+static BLANKS: [Mutex<Option<Arc<ConstTexture>>>; 2] = [Mutex::new(None), Mutex::new(None)];
 
-/// A flat depth of `width` by `height`, of the far plane: 0 for an
-/// inverted depth, else 1. Rests in [`INPUT_REST`].
-fn flat_depth(width: u32, height: u32, inverted: bool) -> Option<Arc<FlatDepth>> {
+/// For [`Blank::Depth`], an R32 float texture of the far plane (0 for an
+/// inverted depth, else 1) the size of `like`; for [`Blank::Vectors`], a
+/// texture like `like` of zeros (no motion, in any of its float formats).
+/// Rests in [`INPUT_REST`].
+fn blank(which: Blank, like: &ID3D12Resource, inverted: bool) -> Option<Arc<ConstTexture>> {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DIMENSION_BUFFER,
         D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT;
-    let made_for = (width, height, inverted);
-    let mut slot = held(&FLAT_DEPTH);
-    if let Some(flat) = slot.as_ref().filter(|f| f.made_for == made_for) {
-        return Some(flat.clone());
+    // SAFETY: a live resource.
+    let like = unsafe { like.GetDesc() };
+    let (format, pattern) = match which {
+        Blank::Depth => (DXGI_FORMAT_R32_FLOAT, if inverted { 0.0f32 } else { 1.0 }.to_bits()),
+        Blank::Vectors => (like.Format, 0),
+    };
+    let made_for = (like.Width, like.Height, format.0, pattern);
+    let mut slot = held(&BLANKS[which as usize]);
+    if let Some(made) = slot.as_ref().filter(|t| t.made_for == made_for) {
+        return Some(made.clone());
     }
     let host = crate::host::host()?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-        Width: u64::from(width),
-        Height: height,
+        Width: like.Width,
+        Height: like.Height,
         DepthOrArraySize: 1,
         MipLevels: 1,
-        Format: DXGI_FORMAT_R32_FLOAT,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         ..Default::default()
     };
@@ -709,7 +729,7 @@ fn flat_depth(width: u32, height: u32, inverted: bool) -> Option<Arc<FlatDepth>>
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
     let buffer = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(1),
+        Width: size.max(4),
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -725,23 +745,28 @@ fn flat_depth(width: u32, height: u32, inverted: bool) -> Option<Arc<FlatDepth>>
             .ok()?;
     }
     let upload = upload?;
-    let far: f32 = if inverted { 0.0 } else { 1.0 };
     let mut data = std::ptr::null_mut();
-    // SAFETY: a live upload buffer of `size` bytes, mapped whole, filled
-    // with the far plane (every row's padding too) and unmapped.
+    // SAFETY: a live upload buffer of at least `size` bytes, mapped whole,
+    // filled with the pattern (every row's padding too) and unmapped.
     unsafe {
         upload.Map(0, None, Some(&mut data)).ok()?;
-        std::slice::from_raw_parts_mut(data.cast::<f32>(), (size / 4) as usize).fill(far);
+        std::slice::from_raw_parts_mut(data.cast::<u32>(), (size / 4) as usize).fill(pattern);
         upload.Unmap(0, None);
     }
-    tracing::info!(width, height, far, "FSR frame generation: the flat depth made");
-    let flat = Arc::new(FlatDepth { texture, upload, footprint, made_for });
-    *slot = Some(flat.clone());
-    Some(flat)
+    tracing::info!(
+        width = like.Width,
+        height = like.Height,
+        format = format.0,
+        pattern = format_args!("{pattern:#010x}"),
+        "FSR frame generation: the blank input made"
+    );
+    let made = Arc::new(ConstTexture { texture, upload, footprint, made_for });
+    *slot = Some(made.clone());
+    Some(made)
 }
 
-impl FlatDepth {
-    /// Records the copy of the far plane into the texture on `list`, from
+impl ConstTexture {
+    /// Records the copy of the pattern into the texture on `list`, from
     /// and back to [`INPUT_REST`].
     ///
     /// # Safety
@@ -1627,13 +1652,8 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
-    let flat = if flat_depth_asked() {
-        // SAFETY: a live resource.
-        let desc = unsafe { inputs.copies.depth.GetDesc() };
-        flat_depth(u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height, inputs.depth_inverted)
-    } else {
-        None
-    };
+    let flat = Blank::Depth.asked().then(|| blank(Blank::Depth, &inputs.copies.depth, inputs.depth_inverted)).flatten();
+    let still = Blank::Vectors.asked().then(|| blank(Blank::Vectors, &inputs.copies.vectors, false)).flatten();
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
@@ -1672,15 +1692,15 @@ pub(crate) fn present(
                     .collect();
                 list.ResourceBarrier(&to_write);
                 let [right, up, forward, position] = view.axes();
-                if let Some(flat) = &flat {
-                    // SAFETY: an open list of ours; `flat` is retired with
-                    // the frame's other textures below.
-                    flat.record(list);
+                for blank in [&flat, &still].into_iter().flatten() {
+                    // SAFETY: an open list of ours; the blanks are retired
+                    // with the frame's other textures below.
+                    blank.record(list);
                 }
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
                     depth: flat.as_ref().map_or(&inputs.copies.depth, |f| &f.texture),
-                    vectors: &inputs.copies.vectors,
+                    vectors: still.as_ref().map_or(&inputs.copies.vectors, |v| &v.texture),
                     picture: &pictures.kept,
                     output: &pictures.generated[0],
                     size,
@@ -1709,7 +1729,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), flat)));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), flat, still)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

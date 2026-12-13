@@ -574,6 +574,12 @@ mod count {
     pub(super) static READS: AtomicU64 = AtomicU64::new(0);
     /// Read commands that left a ring empty while its context had input.
     pub(super) static DRAINED: AtomicU64 = AtomicU64::new(0);
+    /// Of those: a decoder held the voice, so the read could not refill
+    /// it; the voice started less than 100 ms before; or it had less than
+    /// a block decoded ahead.
+    pub(super) static DRAINED_BUSY: AtomicU64 = AtomicU64::new(0);
+    pub(super) static DRAINED_YOUNG: AtomicU64 = AtomicU64::new(0);
+    pub(super) static DRAINED_BEHIND: AtomicU64 = AtomicU64::new(0);
     /// The longest wait of a command for a context's lock.
     pub(super) static WAIT_US: AtomicU64 = AtomicU64::new(0);
     /// The decoder's longest pass, and its longest rest between two passes
@@ -589,16 +595,21 @@ mod count {
     pub(super) fn report() {
         let [enables, disables, reads, drained, wait, pass, rest] =
             [&ENABLES, &DISABLES, &READS, &DRAINED, &WAIT_US, &PASS_US, &REST_US].map(|n| n.swap(0, Relaxed));
+        let [busy, young, behind] = [&DRAINED_BUSY, &DRAINED_YOUNG, &DRAINED_BEHIND].map(|n| n.swap(0, Relaxed));
         let active: u64 = ACTIVE.iter().map(|slots| slots.load(Relaxed)).sum();
         if active + enables + disables + reads == 0 {
             return;
         }
         tracing::info!(
             drained,
+            busy,
+            young,
+            behind,
             rest_us = rest,
             pass_us = pass,
             "XMA audio, the last 10 s: {drained} of the title's {reads} reads emptied a voice whose input was not \
-             used up (it took all that was decoded: the decoders fell behind, heard as crackle); the decoders' \
+             used up ({busy} while a decoder held that voice, {young} in a voice's first 100 ms, {behind} with \
+             too little decoded ahead; heard as crackle); the decoders' \
              longest rest between passes {rest} us (2000 asked: much longer means they waited for the CPU), their \
              longest pass {pass} us; {active} voices playing at the last pass, {enables} started, {disables} \
              stopped; the longest wait of a read for a voice's lock {wait} us"
@@ -737,14 +748,24 @@ impl Xma {
         let size = context.field(0, 22, 5).max(1);
         let read = advance_block(context.field(9, 0, 5), blocks, size);
         context.set_field(9, 0, 5, read);
+        // Why the ring may be left empty: a decoder held the voice, or it
+        // had too little decoded (in its first 100 ms, or later).
+        let mut why = &count::DRAINED_BEHIND;
         if blocks > 0 {
             context.set_field(1, 31, 1, 1);
-            if tuning().lead_ms != 0
-                && let Ok(mut voice) = slot.voice.try_lock()
-                && let Some(voice) = &mut *voice
-            {
-                while let Some(write) = fill_block(context, voice) {
-                    publish(context, write);
+            if tuning().lead_ms != 0 {
+                match slot.voice.try_lock() {
+                    Ok(mut voice) => {
+                        if let Some(voice) = &mut *voice {
+                            if voice.trace.since.elapsed() < Duration::from_millis(100) {
+                                why = &count::DRAINED_YOUNG;
+                            }
+                            while let Some(write) = fill_block(context, voice) {
+                                publish(context, write);
+                            }
+                        }
+                    }
+                    Err(_) => why = &count::DRAINED_BUSY,
                 }
             }
         }
@@ -756,6 +777,7 @@ impl Xma {
             // Empty (writable, and the write block at the read block) before the input ran out.
             if context.field(1, 31, 1) == 1 && context.field(0, 27, 5) % size == read && context.field(2, 31, 1) == 0 {
                 count::DRAINED.fetch_add(1, Ordering::Relaxed);
+                why.fetch_add(1, Ordering::Relaxed);
             }
         }
         drop(taken);
