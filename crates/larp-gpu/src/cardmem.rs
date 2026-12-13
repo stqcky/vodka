@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+mod kernel;
 pub(crate) mod placeline;
 
 /// What may be done with a pool's memory when the use nears the target
@@ -474,6 +475,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         "card memory summary"
     );
+    // Where the driver's memory lies, as the kernel counts it: memory moved off a full card
+    // shows here (gtt, evicted) and nowhere else.
+    kernel::log();
 }
 
 /// The streaming pressure's level now, for the menu and the panel.

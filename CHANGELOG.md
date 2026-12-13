@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Logs
+- Under Wine on Linux, each card memory summary is followed by a `card memory, as the kernel counts it (MB)` line, read from `/proc/self/fdinfo`. It gives the kernel's counts of the game's memory on the card and in the PC's memory (with amdgpu: `drm-memory-vram`, `drm-memory-gtt`, and `amd-evicted-vram` for memory moved off a full card). The summary's `card_mb` is what the driver asked for, wherever the kernel keeps it, so only this line shows memory moved to the PC's, which the card then reads slowly.
 - `LARP_LOG_FILE=<path>` writes the log to a file as well as the console. On Linux, `linux/run.sh` writes `vodka.log` in the saves folder by default and streams it to the terminal, because Proton shows the game's output in a separate console window.
 
 - With FSR frame generation on, the log gets a `frame generation shown:` line every 5 seconds. It gives pictures per second, the spacing between shown pictures (median, 95th and 99th percentile, longest), the median gap into generated and into real pictures, and how long after the game's present its generated picture was shown. A picture counts as shown when the GPU finishes the list that puts it on screen. Adapted from LarpCity's frame-generation report. `LARP_FG_METER=0` turns it off.
