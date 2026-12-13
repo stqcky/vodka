@@ -1533,7 +1533,14 @@ impl HostHeap {
         if let Some(mirror) = &self.mirror {
             mirror.set_buffer(index, stride.is_some());
         }
-        if was {
+        // A slot the pass over the heap's buffer views makes on this thread
+        // is one it is looking at now: naming it for the next pass would only
+        // make that pass look at it a second time and find it the same (in
+        // larp-amd's runs half of the 900 slots a pass looked at, 1.5 ms of 7
+        // a frame). A title write on another thread names its slot as before.
+        // (Adapted from larp-amd, GPL-3.0; `LARP_PASS_ECHO=1` names them
+        // again, to compare.)
+        if was && !(in_heap_pass() && !pass_echo()) {
             self.changed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4261,6 +4268,38 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, None, "null");
+}
+
+thread_local! {
+    /// Whether this thread is inside the walk of slots of the pass over the
+    /// heap's buffer views (`crate::draw`), see [`HostHeap::note_buffer`].
+    static IN_HEAP_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn in_heap_pass() -> bool {
+    IN_HEAP_PASS.with(std::cell::Cell::get)
+}
+
+/// `LARP_PASS_ECHO=1`: the pass names the slots it makes for the next pass, as it did.
+fn pass_echo() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PASS_ECHO").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Marks this thread as walking the pass's slots until dropped.
+pub(crate) struct HeapPassWalk;
+
+impl HeapPassWalk {
+    pub(crate) fn enter() -> Self {
+        IN_HEAP_PASS.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for HeapPassWalk {
+    fn drop(&mut self) {
+        IN_HEAP_PASS.with(|c| c.set(false));
+    }
 }
 
 #[cfg(test)]

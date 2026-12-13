@@ -4551,7 +4551,7 @@ impl Drop for Deferred {
 ///    bottom-of-pipe write is known to satisfy, at an address a flight may
 ///    write ([`late_met`]);
 /// 5. the title blocks on a fence without an event;
-/// 6. the flights hold [`LATE_MOST`] host lists: it waits until there are
+/// 6. the flights hold [`late_most`] host lists: it waits until there are
 ///    fewer, not until there are none.
 ///
 /// What the title is told (bottom-of-pipe writes, fence values) is told
@@ -4764,7 +4764,24 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
-const LATE_MOST: usize = 256;
+///
+/// 512, not the 256 it was (from larp-amd): gameplay frames there held 219
+/// to 264 lists in the air, so 256 was reached every frame and the
+/// submitting thread stopped for it. At 512 the stop only happens when the
+/// CPU runs a whole frame ahead of the card. The slots it can hold:
+/// [`crate::descriptor::host`]'s `SINGLES` is 131,072 and a list takes 29,
+/// so 512 lists hold 14,848 of them. `LARP_LATE_MOST=<n>` (64 or more) sets
+/// it.
+fn late_most() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("LARP_LATE_MOST")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|n| *n >= 64)
+            .unwrap_or(512)
+    })
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -6655,7 +6672,7 @@ fn boost_mmcss_games() -> MmcssGuard {
 /// on the line's lock and [`LINE_LANDED`], and takes the whole list at
 /// once; it is the only thread that takes from it, so nothing is given
 /// back twice. No one waits for the list to drain: the count of lists in
-/// the air ([`LATE_MOST`]) leaves landed lists out. It never ends; the
+/// the air ([`late_most`]) leaves landed lists out. It never ends; the
 /// process ends it.
 fn lander() {
     frame_thread();
@@ -10657,14 +10674,14 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= late_most()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < late_most());
         } else {
             LINE_MOVED.notify_one();
         }
@@ -14693,13 +14710,37 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+/// The swap chain's buffers: three, or what `LARP_SWAP_BUFFERS` asks (2 to
+/// 4). With frame generation two pictures or more are presented to each of
+/// the title's, and with two buffers a present of ours waited for a buffer
+/// to come free, under the presenting side's lock, which the title's present
+/// waits for (`crate::dlssfg`): the frame it ends waited with it.
+/// Adapted from larp-amd b4cab91 and vodka-rdna e501110 (GPL-3.0).
+fn own_buffers() -> u32 {
+    static BUFFERS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BUFFERS.get_or_init(|| {
+        let asked = std::env::var("LARP_SWAP_BUFFERS").ok();
+        let n = match asked.as_deref().map(str::trim).map(str::parse::<u32>) {
+            None => 3,
+            Some(Ok(n)) if (2..=4).contains(&n) => n,
+            Some(_) => {
+                tracing::warn!(
+                    "swap chain: LARP_SWAP_BUFFERS={} is not 2 to 4; 3 are made",
+                    asked.unwrap_or_default()
+                );
+                3
+            }
+        };
+        tracing::info!(buffers = n, "swap chain: buffer count");
+        n
+    })
+}
 
 fn buffers() -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {
         crate::streamline::buffers()
     } else {
-        BUFFERS
+        own_buffers()
     }
 }
 
