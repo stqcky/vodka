@@ -68,6 +68,24 @@ struct Clock {
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
+/// When the last frame began, for even pacing ([`even_pacing`]).
+static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
+/// sooner to catch up (see [`wait`]). Off unless set. From LarpCity
+/// (Zelbrad/VIda-LARP 6426a77).
+fn even_pacing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)"
+            );
+        }
+        on
+    })
+}
 static FRAME: AtomicU64 = AtomicU64::new(0);
 /// Live `frame_rate` override from F10 (`larp_hle::settings::asking`, issue #219):
 /// `(interval_us, until_frame)`. When the title commits a live `frame_rate` change,
@@ -222,7 +240,19 @@ pub(crate) extern "system" fn wait(
     // tick that passed: sleeping on to the next one cost 17 ms of every
     // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
     // time-out shorter than a tick) answer as before.
-    if limit >= wait
+    let even = origin && even_pacing() && limit >= clock_interval();
+    if even {
+        // Even pacing (`LARP_EVEN_PACING=1`): a frame begins one interval
+        // after the last one began, or at once if it is late, but never
+        // sooner. On the grid a late frame is followed by one begun at once
+        // to catch up (presents 14 ms apart after 45 ms ones at a 33 ms
+        // cap), which shows as judder, with frame generation the more.
+        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        wait = begun.map_or(Duration::ZERO, |b| {
+            (b + clock_interval()).saturating_duration_since(now)
+        });
+    } else if limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
         tick -= 1;
@@ -237,6 +267,19 @@ pub(crate) extern "system" fn wait(
     } else {
         sleep_then_spin(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if even {
+            // The begin kept on the even schedule when on time (the wait's
+            // few hundred microseconds over do not add up), moved to now
+            // when late.
+            let now = Instant::now();
+            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+            let target = begun.map_or(now, |b| b + clock_interval());
+            *begun = Some(if now.saturating_duration_since(target) < Duration::from_millis(2) {
+                target
+            } else {
+                now
+            });
+        }
         S_OK
     };
     #[cfg(feature = "diagnostics")]

@@ -11,6 +11,7 @@
 - A loaded texture level is read from upload memory after the mip lock is let go (LarpCity #4448).
 - D3D12MA's TLSF search rejects a full heap at once (VulkanMemoryAllocator fix for its issue #343).
 - Four compute replacement shaders run in 32-lane waves on Radeon, as on NVIDIA (from freaky-larp).
+- `LARP_EVEN_PACING=1` starts each frame at least one frame interval after the previous one. Without it, a frame that follows a late one starts at once to catch up, which shows as judder (from LarpCity). Off by default.
 - Linux: `LARP_RADV_TRANSFER_QUEUE=1` adds `transfer_queue` to `RADV_EXPERIMENTAL` (LarpCity #498).
 
 ### Fixes
