@@ -75,8 +75,14 @@ pub(super) fn log() {
     let spawned = std::thread::Builder::new()
         .name("larp card memory".into())
         .spawn(|| {
-            if let Some(kernel) = line() {
-                tracing::info!(kernel = %kernel, "card memory, as the kernel counts it (MB)");
+            match line() {
+                Ok(kernel) => tracing::info!(kernel = %kernel, "card memory, as the kernel counts it (MB)"),
+                Err(why) => {
+                    static SAID: AtomicBool = AtomicBool::new(false);
+                    if !SAID.swap(true, Relaxed) {
+                        tracing::info!(why = %why, "card memory, as the kernel counts it: nothing read (said once)");
+                    }
+                }
             }
             BUSY.store(false, Relaxed);
         });
@@ -85,21 +91,28 @@ pub(super) fn log() {
     }
 }
 
-/// "key MB, key MB" for the log, or `None` where nothing is read (not under
-/// Wine on Linux, or no card's entry).
-fn line() -> Option<String> {
-    let dir = std::fs::read_dir(r"Z:\proc\self\fdinfo").ok()?;
+/// "key MB, key MB" for the log, or why nothing is read (not under Wine
+/// on Linux, or no card's entry).
+fn line() -> Result<String, String> {
+    let dir = std::fs::read_dir(r"Z:\proc\self\fdinfo")
+        .map_err(|e| format!("Z:\\proc\\self\\fdinfo: {e}"))?;
     let texts: Vec<String> = dir
         .flatten()
         .filter_map(|e| std::fs::read_to_string(e.path()).ok())
         .collect();
     let sums = total(texts.iter().map(String::as_str));
-    (!sums.is_empty()).then(|| {
-        sums.iter()
-            .map(|(k, v)| format!("{k} {}", v >> 20))
-            .collect::<Vec<_>>()
-            .join(", ")
-    })
+    if sums.is_empty() {
+        let drm = texts.iter().filter(|t| t.contains("drm-driver")).count();
+        return Err(format!(
+            "{} entries read, {drm} of a card, none with a memory count",
+            texts.len()
+        ));
+    }
+    Ok(sums
+        .iter()
+        .map(|(k, v)| format!("{k} {}", v >> 20))
+        .collect::<Vec<_>>()
+        .join(", "))
 }
 
 #[cfg(test)]
@@ -145,6 +158,6 @@ mod tests {
             texts.len()
         );
         // No card here: nothing to log.
-        let _ = line();
+        eprintln!("{:?}", line());
     }
 }
