@@ -1143,6 +1143,9 @@ impl Presenting {
         }
         if ran {
             self.present();
+            // The title's present this picture leads on from, for the first generated one.
+            let title_at = if shown == Shown::Generated(0) { self.last } else { None };
+            shown_meter::note(&self.fence, self.sent, shown, title_at);
         }
     }
 
@@ -1162,6 +1165,7 @@ impl Presenting {
             match shown {
                 Shown::Generated(_) => {
                     DROPPED.fetch_add(1, Relaxed);
+                    shown_meter::dropped(1);
                 }
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
@@ -2093,10 +2097,220 @@ pub(crate) fn before_resize() {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+    shown_meter::dropped(p.waiting.iter().filter(|(_, s)| matches!(s, Shown::Generated(_))).count() as u64);
     p.waiting.clear();
     p.anew = true;
     p.earlier = None;
     p.wait();
+}
+
+/// When FSR frame generation's pictures reach the screen, and a line every
+/// 5 s about how evenly they do (release builds too; `LARP_FG_METER=0` for
+/// none). Ported from LarpCity's `ShownMeter`, measured differently: a
+/// picture is counted as shown when the list of ours that puts it into the
+/// swap chain's buffer has finished on the card (the present behind it then
+/// flips at once, with tearing), which a thread of its own waits for on our
+/// fence. Taken at the Present call instead, the first generated picture
+/// would look shown right after the title's present, however long the card
+/// takes to make it.
+mod shown_meter {
+    use super::Shown;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+
+    /// A picture whose list signals `value` on `fence`.
+    struct Noted {
+        fence: ID3D12Fence,
+        value: u64,
+        shown: Shown,
+        title_at: Option<Instant>,
+    }
+    // SAFETY: a D3D12 fence is free-threaded.
+    unsafe impl Send for Noted {}
+
+    /// Generated pictures let go of (late) since the last line.
+    static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+    fn sender() -> Option<&'static Sender<Noted>> {
+        static TX: OnceLock<Option<Sender<Noted>>> = OnceLock::new();
+        TX.get_or_init(|| {
+            if std::env::var("LARP_FG_METER").is_ok_and(|v| v.trim() == "0") {
+                return None;
+            }
+            let (tx, rx) = channel();
+            std::thread::Builder::new().name("larp-fg-meter".into()).spawn(move || run(rx)).ok()?;
+            Some(tx)
+        })
+        .as_ref()
+    }
+
+    /// A picture was presented behind our fence's `value`.
+    pub(super) fn note(fence: &ID3D12Fence, value: u64, shown: Shown, title_at: Option<Instant>) {
+        if let Some(tx) = sender() {
+            let _ = tx.send(Noted { fence: fence.clone(), value, shown, title_at });
+        }
+    }
+
+    /// `n` generated pictures were let go of, never shown.
+    pub(super) fn dropped(n: u64) {
+        DROPPED.fetch_add(n, Relaxed);
+    }
+
+    fn run(rx: Receiver<Noted>) {
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        // SAFETY: plain object creation.
+        let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else { return };
+        let mut meter = Meter::new(Instant::now());
+        while let Ok(n) = rx.recv() {
+            // SAFETY: our fence and event; the wait is bounded (a removed device never signals).
+            unsafe {
+                if n.fence.GetCompletedValue() < n.value && n.fence.SetEventOnCompletion(n.value, event).is_ok() {
+                    let _ = WaitForSingleObject(event, 500);
+                }
+            }
+            let now = Instant::now();
+            if let Some(line) = meter.shown(n.shown, n.title_at, now, DROPPED.swap(0, Relaxed)) {
+                tracing::info!("{line}");
+            }
+        }
+    }
+
+    /// What was shown since the last line.
+    pub(super) struct Meter {
+        since: Instant,
+        last: Option<Instant>,
+        /// Microseconds from the picture shown before, ending on a generated
+        /// picture / on the title's own: kept apart, since short steps into one
+        /// kind and long ones into the other are the uneven pacing players see.
+        into_generated: Vec<u32>,
+        into_kept: Vec<u32>,
+        dropped: u64,
+        /// Microseconds from the title's present until its first generated
+        /// picture was shown.
+        made_after: Vec<u32>,
+    }
+
+    fn micros(d: Duration) -> u32 {
+        d.as_micros().min(u128::from(u32::MAX)) as u32
+    }
+
+    impl Meter {
+        const EVERY: Duration = Duration::from_secs(5);
+
+        pub(super) fn new(now: Instant) -> Self {
+            Meter {
+                since: now,
+                last: None,
+                into_generated: Vec::new(),
+                into_kept: Vec::new(),
+                dropped: 0,
+                made_after: Vec::new(),
+            }
+        }
+
+        /// One picture shown at `now`; the line, every [`Self::EVERY`].
+        pub(super) fn shown(&mut self, shown: Shown, title_at: Option<Instant>, now: Instant, dropped: u64) -> Option<String> {
+            self.dropped += dropped;
+            if let Some(before) = self.last.replace(now) {
+                let us = micros(now.saturating_duration_since(before));
+                match shown {
+                    Shown::Generated(_) => self.into_generated.push(us),
+                    Shown::Kept => self.into_kept.push(us),
+                }
+            }
+            if let Some(at) = title_at {
+                self.made_after.push(micros(now.saturating_duration_since(at)));
+            }
+            let over = now.saturating_duration_since(self.since);
+            if over < Self::EVERY {
+                return None;
+            }
+            let line = self.summary(over);
+            *self = Meter { last: self.last, ..Meter::new(now) };
+            line
+        }
+
+        /// The line for what was counted over `over`; none when nothing
+        /// generated was shown.
+        fn summary(&mut self, over: Duration) -> Option<String> {
+            if self.into_generated.is_empty() {
+                return None;
+            }
+            let (g, k) = (self.into_generated.len(), self.into_kept.len());
+            let rate = (g + k) as f64 / over.as_secs_f64().max(1e-3);
+            let gen_median = percentile(&mut self.into_generated, 0.5);
+            let kept_median = percentile(&mut self.into_kept, 0.5);
+            let mut all: Vec<u32> = self.into_generated.iter().chain(&self.into_kept).copied().collect();
+            let (median, p95, p99, longest) =
+                (percentile(&mut all, 0.5), percentile(&mut all, 0.95), percentile(&mut all, 0.99), percentile(&mut all, 1.0));
+            let made = percentile(&mut self.made_after, 0.5);
+            Some(format!(
+                "frame generation shown: {rate:.1} pictures/s ({g} generated, {k} the title's, {} late and left out); \
+                 between shown pictures median {median:.1} ms, 95th percentile {p95:.1}, 99th {p99:.1}, longest {longest:.1}; \
+                 median into a generated one {gen_median:.1} ms, into the title's {kept_median:.1} ms; the first generated \
+                 picture shown {made:.1} ms after the title's present (median)",
+                self.dropped
+            ))
+        }
+    }
+
+    /// The `share` (0..=1) percentile of `v` in ms; reorders `v`. 0 for none.
+    fn percentile(v: &mut [u32], share: f64) -> f64 {
+        if v.is_empty() {
+            return 0.0;
+        }
+        let at = ((v.len() - 1) as f64 * share.clamp(0.0, 1.0)).round() as usize;
+        f64::from(*v.select_nth_unstable(at).1) / 1e3
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Meter, Shown};
+        use std::time::{Duration, Instant};
+
+        fn ms(n: u64) -> Duration {
+            Duration::from_millis(n)
+        }
+
+        #[test]
+        fn even_and_uneven_pacing_read_apart() {
+            let t = Instant::now();
+            // Even: a picture every 16 ms, alternating, the generated one 16 ms after the title's present.
+            let mut even = Meter::new(t);
+            let mut line = None;
+            for i in 0..400u64 {
+                let shown = if i % 2 == 0 { Shown::Generated(0) } else { Shown::Kept };
+                let title_at = (i % 2 == 0 && i > 0).then(|| t + ms(16 * (i - 1)));
+                line = line.or(even.shown(shown, title_at, t + ms(16 * i), 0));
+            }
+            let line = line.expect("a line after 5 s");
+            assert!(line.contains("median into a generated one 16.0 ms, into the title's 16.0 ms"), "{line}");
+            assert!(line.contains("shown 16.0 ms after the title's present"), "{line}");
+            // Uneven: 28 ms into each generated picture, 5 ms into the title's.
+            let mut uneven = Meter::new(t);
+            let mut at = t;
+            let mut line = None;
+            for i in 0..400u64 {
+                let (shown, step) = if i % 2 == 0 { (Shown::Generated(0), 28) } else { (Shown::Kept, 5) };
+                at += ms(step);
+                line = line.or(uneven.shown(shown, None, at, 0));
+            }
+            let line = line.expect("a line after 5 s");
+            assert!(line.contains("into a generated one 28.0 ms, into the title's 5.0 ms"), "{line}");
+        }
+
+        #[test]
+        fn no_line_without_generated_pictures() {
+            let t = Instant::now();
+            let mut m = Meter::new(t);
+            for i in 0..400u64 {
+                assert_eq!(m.shown(Shown::Kept, None, t + ms(33 * i), 0), None);
+            }
+        }
+    }
 }
 
 /// The thread that shows the pictures that wait, each at its time.
