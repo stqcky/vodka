@@ -646,6 +646,132 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     Some(made)
 }
 
+/// `LARP_FSR_FG_FLAT_DEPTH=1`: a test, not a fix. FSR frame generation is
+/// given a depth of the far plane everywhere in place of the title's, so
+/// none of the marks it draws can come from the depth: no disocclusion
+/// found from it and no surface put in front of another by it. Where a
+/// mark in the generated pictures goes away with this on, it came from the
+/// title's depth.
+fn flat_depth_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let on = std::env::var("LARP_FSR_FG_FLAT_DEPTH").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::warn!(
+                "FSR frame generation: given a flat depth (the far plane everywhere) in place of the title's \
+                 (LARP_FSR_FG_FLAT_DEPTH=1); a test, expect the car and what is near to smear more"
+            );
+        }
+        on
+    })
+}
+
+/// A texture of the far plane, and the upload buffer it is copied from on
+/// each list that uses it (a copy of a few MB, as cheap as keeping state).
+struct FlatDepth {
+    texture: ID3D12Resource,
+    upload: ID3D12Resource,
+    footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    made_for: (u32, u32, bool),
+}
+
+static FLAT_DEPTH: Mutex<Option<Arc<FlatDepth>>> = Mutex::new(None);
+
+/// A flat depth of `width` by `height`, of the far plane: 0 for an
+/// inverted depth, else 1. Rests in [`INPUT_REST`].
+fn flat_depth(width: u32, height: u32, inverted: bool) -> Option<Arc<FlatDepth>> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_DIMENSION_BUFFER,
+        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT;
+    let made_for = (width, height, inverted);
+    let mut slot = held(&FLAT_DEPTH);
+    if let Some(flat) = slot.as_ref().filter(|f| f.made_for == made_for) {
+        return Some(flat.clone());
+    }
+    let host = crate::host::host()?;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(width),
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R32_FLOAT,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let texture = texture(&desc, INPUT_REST)?;
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut size = 0u64;
+    // SAFETY: a plain query writing one footprint and its size.
+    unsafe { host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut size)) };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let buffer = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut upload: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of an upload buffer.
+    unsafe {
+        host.device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut upload)
+            .ok()?;
+    }
+    let upload = upload?;
+    let far: f32 = if inverted { 0.0 } else { 1.0 };
+    let mut data = std::ptr::null_mut();
+    // SAFETY: a live upload buffer of `size` bytes, mapped whole, filled
+    // with the far plane (every row's padding too) and unmapped.
+    unsafe {
+        upload.Map(0, None, Some(&mut data)).ok()?;
+        std::slice::from_raw_parts_mut(data.cast::<f32>(), (size / 4) as usize).fill(far);
+        upload.Unmap(0, None);
+    }
+    tracing::info!(width, height, far, "FSR frame generation: the flat depth made");
+    let flat = Arc::new(FlatDepth { texture, upload, footprint, made_for });
+    *slot = Some(flat.clone());
+    Some(flat)
+}
+
+impl FlatDepth {
+    /// Records the copy of the far plane into the texture on `list`, from
+    /// and back to [`INPUT_REST`].
+    ///
+    /// # Safety
+    /// `list` is open; whatever records it holds `self` until it has run.
+    unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        };
+        // SAFETY (each): the location borrows a live resource of ours for
+        // the call, without a reference of its own (as `host.rs` does).
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&self.upload) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: self.footprint },
+        };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&self.texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        // SAFETY: as the caller promises; both resources live.
+        unsafe {
+            list.ResourceBarrier(&[transition(&self.texture, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            list.ResourceBarrier(&[transition(&self.texture, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST)]);
+        }
+    }
+}
+
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
@@ -1501,6 +1627,13 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let flat = if flat_depth_asked() {
+        // SAFETY: a live resource.
+        let desc = unsafe { inputs.copies.depth.GetDesc() };
+        flat_depth(u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height, inputs.depth_inverted)
+    } else {
+        None
+    };
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
@@ -1539,9 +1672,14 @@ pub(crate) fn present(
                     .collect();
                 list.ResourceBarrier(&to_write);
                 let [right, up, forward, position] = view.axes();
+                if let Some(flat) = &flat {
+                    // SAFETY: an open list of ours; `flat` is retired with
+                    // the frame's other textures below.
+                    flat.record(list);
+                }
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
-                    depth: &inputs.copies.depth,
+                    depth: flat.as_ref().map_or(&inputs.copies.depth, |f| &f.texture),
                     vectors: &inputs.copies.vectors,
                     picture: &pictures.kept,
                     output: &pictures.generated[0],
@@ -1571,7 +1709,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), flat)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
