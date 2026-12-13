@@ -176,6 +176,13 @@ unsafe extern "system" fn hook_spatial_init(
     // for `SpatialInitFn`.
     let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
 
+    // Before the title makes its stream, so the stream's setup is seen.
+    #[cfg(windows)]
+    // SAFETY: the title's IMMDevice, alive for this call.
+    unsafe {
+        win_probe::watch_output(device)
+    };
+
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
@@ -313,6 +320,23 @@ mod win_probe {
                 "audio: the output endpoint's period (how much the title's mixer writes each time it is woken)"
             ),
             Err(e) => tracing::info!(error = %e, "audio: the output endpoint's period could not be asked"),
+        }
+    }
+
+    /// Hooks Wine's audio client (`crate::audio_out`) through a client made
+    /// on `device` for that alone.
+    ///
+    /// # Safety
+    /// `device` is a valid `IMMDevice` pointer for the duration of the call.
+    pub(super) unsafe fn watch_output(device: *mut c_void) {
+        // SAFETY: the caller's live interface pointer.
+        let Some(device) = (unsafe { IMMDevice::from_raw_borrowed(&device) }) else {
+            return;
+        };
+        // SAFETY: a fresh audio client, used only for its vtable.
+        if let Ok(client) = unsafe { device.Activate::<IAudioClient>(CLSCTX_ALL, None) } {
+            // SAFETY: alive until `client` drops.
+            unsafe { crate::audio_out::watch(client.as_raw()) };
         }
     }
 

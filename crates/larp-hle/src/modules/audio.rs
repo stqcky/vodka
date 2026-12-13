@@ -408,7 +408,7 @@ fn tuning() -> &'static Tuning {
 }
 
 /// Whether this process runs under Wine (Proton): its ntdll has `wine_get_version`.
-fn on_wine() -> bool {
+pub(crate) fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| crate::host::function("ntdll.dll", "wine_get_version").is_some())
 }
@@ -1147,6 +1147,8 @@ fn wake_decoder_slot(index: u32) {
                         if stats && said.elapsed() >= Duration::from_secs(10) {
                             said = Instant::now();
                             count::report();
+                            #[cfg(windows)]
+                            crate::audio_out::report();
                         }
                         let rested = Instant::now();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.

@@ -11,6 +11,9 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+// Wine's audio output: how far ahead the title's mixer stays, and a wake that keeps it ahead.
+#[cfg(windows)]
+mod audio_out;
 pub mod firstperson;
 mod host;
 pub mod modules;
