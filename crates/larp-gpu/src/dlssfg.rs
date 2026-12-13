@@ -983,6 +983,10 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// The fence value behind the title's frame's first generated picture
+    /// and the title's present, while [`pacer`] waits for the card to make
+    /// it before it times the pictures that follow ([`pace_from_made`]).
+    anchor: Option<(u64, Instant)>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1015,6 +1019,7 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            anchor: None,
         })
     }
 
@@ -1160,6 +1165,7 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
             match shown {
@@ -1602,8 +1608,11 @@ pub(crate) fn present(
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
+    // even steps of its frame time, from when the card has made the first
+    // (`pacer`), if one was presented.
+    let before = p.sent;
     p.show(host, Shown::Generated(0));
+    p.anchor = (pace_from_made() && p.sent > before).then_some((p.sent, now));
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
@@ -2099,6 +2108,7 @@ pub(crate) fn before_resize() {
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     shown_meter::dropped(p.waiting.iter().filter(|(_, s)| matches!(s, Shown::Generated(_))).count() as u64);
     p.waiting.clear();
+    p.anchor = None;
     p.anew = true;
     p.earlier = None;
     p.wait();
@@ -2313,12 +2323,97 @@ mod shown_meter {
     }
 }
 
+/// Whether the steps between shown pictures start when the card has made
+/// the first generated one (`LARP_FG_PACE_MADE`, on unless `0`) or at the
+/// title's present. Ported from LarpCity: when the card is still busy with
+/// the title's frame at its present, the first generated picture reaches the
+/// screen late, and the title's own one, timed from the present, right after
+/// it.
+fn pace_from_made() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The most [`pacer`] waits for the first generated picture, and moves the
+/// others by: a step between shown pictures less a margin, so the title's own
+/// picture (queued `each` steps after its present) stays ahead of the title's
+/// next present.
+fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
+    let slot = interval / (each.max(1) + 1);
+    let margin = Duration::from_millis(1).min(slot / 4);
+    slot.saturating_sub(margin)
+}
+
+/// The pictures that wait, moved by `shift`, the time the card took to make
+/// the first generated one after the title's present at `start`. From three
+/// waiting (4× up) moving all of them would eat the time before the title's
+/// next frame: they are fitted between the first generated picture and the
+/// title's own one, whose time stays.
+fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, shift: Duration) {
+    let n = waiting.len() as u32;
+    if n >= 3 {
+        let last = waiting.back().map_or(start, |(at, _)| *at);
+        let first = (start + shift).min(last);
+        let span = last.saturating_duration_since(first);
+        for (i, (at, _)) in waiting.iter_mut().enumerate() {
+            *at = first + span * (i as u32 + 1) / n;
+        }
+    } else {
+        for (at, _) in waiting {
+            *at += shift;
+        }
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    // SAFETY: plain object creation (auto-reset, this thread's only).
+    let event = unsafe { CreateEventW(None, false, false, None) }.ok();
     let mut presenting = held(&PRESENTING);
     loop {
+        // The first generated picture not yet made: once the card has made
+        // it, the pictures that wait move by the time that took, so each
+        // follows the one before by a whole step (at most `anchor_wait_cap`).
+        if let Some(p) = presenting.as_mut()
+            && let Some((value, since)) = p.anchor
+        {
+            // SAFETY: our fence.
+            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let took = since.elapsed();
+            let each = (p.waiting.len() as u32).max(generated_each()).max(1);
+            let most = anchor_wait_cap(p.interval, each);
+            if made || took >= most {
+                p.anchor = None;
+                anchor_deadlines(&mut p.waiting, since, took.min(most));
+                continue;
+            }
+            let left = most - took;
+            let fence = p.fence.clone();
+            // SAFETY: our fence and event; a stale signal from a wait that
+            // ended on its timeout is reset first.
+            let armed = event.is_some_and(|event| unsafe {
+                let _ = ResetEvent(event);
+                fence.SetEventOnCompletion(value, event).is_ok()
+            });
+            if let (true, Some(event)) = (armed, event)
+                && left >= Duration::from_millis(1)
+            {
+                drop(presenting);
+                // SAFETY: our event; the wait is bounded (whole milliseconds, rounded down).
+                unsafe { WaitForSingleObject(event, left.as_millis().min(250) as u32) };
+                presenting = held(&PRESENTING);
+            } else {
+                // No event, or under a millisecond left: look again shortly.
+                presenting = WAITING
+                    .wait_timeout(presenting, left.min(Duration::from_micros(500)))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            continue;
+        }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
@@ -2337,6 +2432,51 @@ fn pacer() {
                 }
             }
         };
+    }
+}
+
+#[cfg(test)]
+mod anchor_tests {
+    use super::*;
+
+    fn times(q: &VecDeque<(Instant, Shown)>) -> Vec<Instant> {
+        q.iter().map(|(at, _)| *at).collect()
+    }
+
+    #[test]
+    fn the_cap_keeps_the_titles_picture_ahead_of_its_next_present() {
+        let interval = Duration::from_micros(33_333);
+        for each in 1..=3 {
+            let most = anchor_wait_cap(interval, each);
+            let kept = interval * each / (each + 1);
+            assert!(kept + most < interval, "{each}x");
+            assert!(most > Duration::ZERO);
+        }
+    }
+
+    #[test]
+    fn two_x_moves_the_titles_picture_by_the_shift() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut q = VecDeque::from([(start + ms(16), Shown::Kept)]);
+        anchor_deadlines(&mut q, start, ms(10));
+        assert_eq!(times(&q), vec![start + ms(26)]);
+    }
+
+    #[test]
+    fn four_x_keeps_the_titles_picture_at_its_time() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut q = VecDeque::from([
+            (start + ms(8), Shown::Generated(1)),
+            (start + ms(16), Shown::Generated(2)),
+            (start + ms(24), Shown::Kept),
+        ]);
+        anchor_deadlines(&mut q, start, ms(6));
+        assert_eq!(times(&q), vec![start + ms(12), start + ms(18), start + ms(24)]);
+        // Made only after the title's picture was due: all at its time.
+        anchor_deadlines(&mut q, start, ms(30));
+        assert_eq!(times(&q), vec![start + ms(24); 3]);
     }
 }
 

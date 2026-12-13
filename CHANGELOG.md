@@ -17,6 +17,7 @@
 - D3D12MA's TLSF search rejects a full heap at once (VulkanMemoryAllocator fix for its issue #343).
 - Four compute replacement shaders run in 32-lane waves on Radeon, as on NVIDIA (from freaky-larp).
 - `LARP_EVEN_PACING=1` starts each frame at least one frame interval after the previous one. Without it, a frame that follows a late one starts at once to catch up, which shows as judder (from LarpCity). Off by default.
+- FSR frame generation times the pictures after the first generated one from when the GPU has finished that one, not from the game's present. The shift is capped so the game's own picture still comes before its next frame. When the GPU was still busy with the game's frame at the present, the generated picture used to reach the screen late and the game's own one right behind it, so the two bunched together (median 29 ms into a generated picture against 4 ms into the game's at FSR Performance). Ported from LarpCity's pacer anchor. `LARP_FG_PACE_MADE=0` times them from the present again.
 - Linux: `LARP_RADV_TRANSFER_QUEUE=1` adds `transfer_queue` to `RADV_EXPERIMENTAL` (LarpCity #498).
 
 ### Fixes
