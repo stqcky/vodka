@@ -493,7 +493,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         } else {
             add(UNMATCHED, 1);
         }
+        let count = order.len();
         drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
+        host.late_sent(queue, count);
         return true;
     }
     CALL.with(|c| {
@@ -509,6 +511,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             prepared: Vec::new(),
         })
     });
+    let mut count = 0;
     for g in 0..groups {
         CALL.with(|c| {
             if let Some(call) = c.borrow_mut().as_mut() {
@@ -516,9 +519,11 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             }
         });
         let (taken, order) = crate::list::detach(&lists[plan.bounds[g]..plan.bounds[g + 1]]);
+        count += order.len();
         submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted);
     }
     drop(submitted);
+    host.late_sent(queue, count);
     let sends = CALL.with(|c| c.borrow_mut().as_mut().map(|call| std::mem::take(&mut call.sends))).unwrap_or_default();
     add(GROUPS, sends.len() as u64);
     if sends.len() > 1 {

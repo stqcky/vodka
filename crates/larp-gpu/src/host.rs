@@ -10604,7 +10604,18 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+        let count = order.len();
         drop(self.execute_late_group(lists, order, queue, after, None));
+        self.late_sent(queue, count);
+    }
+
+    /// `count` host lists went to host queue `queue` with [`late`], and the
+    /// submission lock is let go of: frame generation's midframe pacing
+    /// counts the graphics queue's (`crate::dlssfg::graphics_submitted`).
+    pub(crate) fn late_sent(&self, queue: usize, count: usize) {
+        if queue == crate::queues::GRAPHICS && count != 0 {
+            crate::dlssfg::graphics_submitted(self, count);
+        }
     }
 
     /// Split title submissions keep the submission lock across the groups

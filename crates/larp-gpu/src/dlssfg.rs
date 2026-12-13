@@ -74,7 +74,7 @@
 //! steps aside meanwhile, and DLSS does not take over.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -987,6 +987,9 @@ struct Presenting {
     /// and the title's present, while [`pacer`] waits for the card to make
     /// it before it times the pictures that follow ([`pace_from_made`]).
     anchor: Option<(u64, Instant)>,
+    /// Where the title's own picture goes into the next frame's work on the
+    /// graphics queue ([`midframe_on`]).
+    mid: Midframe,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1020,6 +1023,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            mid: Midframe::new(),
         })
     }
 
@@ -1165,6 +1169,7 @@ impl Presenting {
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
+        MIDFRAME_TARGET.store(0, Release);
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
@@ -1612,6 +1617,16 @@ pub(crate) fn present(
     // (`pacer`), if one was presented.
     let before = p.sent;
     p.show(host, Shown::Generated(0));
+    if midframe_on(host) {
+        let lists = MIDFRAME_LISTS.swap(0, Relaxed);
+        let target = p.mid.arm_for_next_frame(lists, each);
+        if p.sent > before {
+            p.mid.push_observe(p.sent, true, false);
+            MIDFRAME_TARGET.store(target, Release);
+        } else {
+            MIDFRAME_TARGET.store(0, Release);
+        }
+    }
     p.anchor = (pace_from_made() && p.sent > before).then_some((p.sent, now));
     let step = p.interval / (each + 1);
     for k in 1..each {
@@ -2103,8 +2118,10 @@ pub(crate) fn before_resize() {
             p.wait();
         }
     }
+    MIDFRAME_TARGET.store(0, Release);
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return };
+    p.mid.observe.clear();
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     shown_meter::dropped(p.waiting.iter().filter(|(_, s)| matches!(s, Shown::Generated(_))).count() as u64);
     p.waiting.clear();
@@ -2183,7 +2200,10 @@ mod shown_meter {
             }
             let now = Instant::now();
             if let Some(line) = meter.shown(n.shown, n.title_at, now, DROPPED.swap(0, Relaxed)) {
-                tracing::info!("{line}");
+                match super::MIDFRAME_SHOWN.swap(0, Relaxed) {
+                    0 => tracing::info!("{line}"),
+                    mid => tracing::info!("{line}; {mid} of the title's put in midframe"),
+                }
             }
         }
     }
@@ -2374,6 +2394,11 @@ fn pacer() {
     let event = unsafe { CreateEventW(None, false, false, None) }.ok();
     let mut presenting = held(&PRESENTING);
     loop {
+        if let Some(p) = presenting.as_mut()
+            && midframe_on(host)
+        {
+            p.mid.drain_completed(&p.fence);
+        }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so each
         // follows the one before by a whole step (at most `anchor_wait_cap`).
@@ -2385,19 +2410,46 @@ fn pacer() {
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
-            if made || took >= most {
+            // Armed, midframe pacing puts the title's picture into the next
+            // frame's work: the wait for the generated one goes on past the
+            // cap, to tell a deep queue from a shallow one.
+            let mid_armed = midframe_on(host) && MIDFRAME_TARGET.load(Acquire) != 0;
+            if made || (!mid_armed && took >= most) {
                 p.anchor = None;
-                anchor_deadlines(&mut p.waiting, since, took.min(most));
+                if mid_armed {
+                    let step = p.interval / (each + 1);
+                    if took < step / 2 {
+                        // A shallow queue (the CPU bound, a cap, a menu): the timer paces it.
+                        MIDFRAME_TARGET.store(0, Release);
+                        for (at, _) in p.waiting.iter_mut() {
+                            *at += took;
+                        }
+                    } else {
+                        // A deep queue (the card bound): `graphics_submitted` puts it
+                        // in halfway through the next frame's lists; the timer only
+                        // where the title stalls before that.
+                        let safety = midframe_safety_deadline(since, took, step);
+                        for (at, _) in p.waiting.iter_mut() {
+                            *at = safety;
+                        }
+                    }
+                } else {
+                    anchor_deadlines(&mut p.waiting, since, took.min(most));
+                }
                 continue;
             }
-            let left = most - took;
+            let left = most.saturating_sub(took);
+            // While midframe pacing times completions it observes, the
+            // condvar's short timeouts, not the fence's event.
+            let observing = midframe_on(host) && !p.mid.observe.is_empty();
             let fence = p.fence.clone();
             // SAFETY: our fence and event; a stale signal from a wait that
             // ended on its timeout is reset first.
-            let armed = event.is_some_and(|event| unsafe {
-                let _ = ResetEvent(event);
-                fence.SetEventOnCompletion(value, event).is_ok()
-            });
+            let armed = !observing
+                && event.is_some_and(|event| unsafe {
+                    let _ = ResetEvent(event);
+                    fence.SetEventOnCompletion(value, event).is_ok()
+                });
             if let (true, Some(event)) = (armed, event)
                 && left >= Duration::from_millis(1)
             {
@@ -2406,32 +2458,271 @@ fn pacer() {
                 unsafe { WaitForSingleObject(event, left.as_millis().min(250) as u32) };
                 presenting = held(&PRESENTING);
             } else {
-                // No event, or under a millisecond left: look again shortly.
+                // No event, under a millisecond left or past the cap (armed),
+                // or observing: look again shortly.
+                let poll = Duration::from_micros(500);
                 presenting = WAITING
-                    .wait_timeout(presenting, left.min(Duration::from_micros(500)))
+                    .wait_timeout(presenting, if left.is_zero() { poll } else { left.min(poll) })
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
             }
             continue;
         }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
+        let observing = midframe_on(host) && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
+        let poll = Duration::from_micros(500);
         presenting = match due {
+            None if observing => WAITING.wait_timeout(presenting, poll).unwrap_or_else(|e| e.into_inner()).0,
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let wait = if observing { (at - now).min(poll) } else { at - now };
+                    WAITING.wait_timeout(presenting, wait).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((_, shown)) = p.waiting.pop_front()
                     {
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                        let before = p.sent;
                         p.show(host, shown);
+                        if midframe_on(host) {
+                            MIDFRAME_TARGET.store(0, Release);
+                            if p.sent > before {
+                                p.mid.push_observe(p.sent, false, false);
+                            }
+                        }
                     }
                     presenting
                 }
             }
         };
+    }
+}
+
+/// The graphics queue's host lists sent since the title's last present
+/// (with midframe pacing on), and how many of the next frame's to send
+/// before the title's own picture goes in ([`graphics_submitted`]; 0 for
+/// none).
+static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
+static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether, at 2×, the title's own picture goes into the next frame's work
+/// on the graphics queue halfway through its lists, where the card is
+/// still busy with it (LarpCity's midframe pacing, `LARP_FG_MIDFRAME`).
+/// With a single graphics queue (Radeon on RADV and on AMD's own driver),
+/// a picture timed on the CPU otherwise lands before or after the whole
+/// next frame's work: shown late, or with the generated one. Decided once,
+/// and said once.
+fn midframe_on(host: &Host) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = match std::env::var("LARP_FG_MIDFRAME").as_deref().map(str::trim) {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        };
+        let amd = host.is_amd();
+        let on = midframe_decide(asked, amd);
+        let state = if on { "on" } else { "off" };
+        let why = if asked.is_some() { "set by LARP_FG_MIDFRAME" } else { "the default" };
+        tracing::info!(amd, "frame generation: midframe pacing {state} ({why}; a Radeon card: {amd})");
+        on
+    })
+}
+
+/// Midframe pacing from `LARP_FG_MIDFRAME` (`asked`: on or off wins) and,
+/// when it is unset, on for a Radeon card (`amd`), whose drivers have one
+/// graphics queue. (LarpCity asks Vulkan for the queue count; vodka has no
+/// way to yet.)
+fn midframe_decide(asked: Option<bool>, amd: bool) -> bool {
+    asked.unwrap_or(amd)
+}
+
+/// Midframe pacing's state: a smoothed count of the title's graphics lists
+/// a frame, the fraction of them after which the title's picture goes in,
+/// and the card's completion of the pictures shown, to move that fraction
+/// so the steps into and out of the title's picture come out even.
+struct Midframe {
+    lists: f64,
+    split: f64,
+    /// Fence values yet to complete: `(value, generated, put in midframe)`.
+    observe: VecDeque<(u64, bool, bool)>,
+    last_generated: Option<Instant>,
+    last_kept: Option<Instant>,
+    /// Milliseconds from the last generated picture to the title's, and
+    /// whether that one was put in midframe.
+    into_kept: Option<(f64, bool)>,
+}
+
+impl Midframe {
+    fn new() -> Self {
+        Self { lists: 0.0, split: 0.50, observe: VecDeque::new(), last_generated: None, last_kept: None, into_kept: None }
+    }
+
+    /// Takes in the last frame's `lists` and gives the next frame's count
+    /// to put the title's picture in after (0: not at all; only at 2× and
+    /// for frames of four lists or more).
+    fn arm_for_next_frame(&mut self, lists: usize, each: u32) -> usize {
+        if lists > 0 {
+            self.lists = if self.lists == 0.0 { lists as f64 } else { self.lists * 0.85 + lists as f64 * 0.15 };
+        }
+        if each == 1 && self.lists >= 4.0 {
+            (self.lists * self.split).round().clamp(1.0, self.lists) as usize
+        } else {
+            0
+        }
+    }
+
+    fn push_observe(&mut self, value: u64, generated: bool, injected: bool) {
+        if self.observe.len() >= 12 {
+            self.observe.pop_front();
+        }
+        self.observe.push_back((value, generated, injected));
+    }
+
+    /// A shown picture completed `now`: the split moves so the step into
+    /// the title's picture (when it was put in midframe) and the step out of
+    /// it come out even.
+    fn completed(&mut self, now: Instant, generated: bool, injected: bool) {
+        if generated {
+            if let Some(kept) = self.last_kept {
+                let out = now.saturating_duration_since(kept).as_secs_f64() * 1e3;
+                if (0.1..=150.0).contains(&out)
+                    && let Some((into, was_injected)) = self.into_kept.take()
+                    && was_injected
+                {
+                    let total = into + out;
+                    if (4.0..=150.0).contains(&total) {
+                        let err = (into / total - 0.50).clamp(-0.20, 0.20);
+                        self.split = (self.split - 0.10 * err).clamp(0.10, 0.90);
+                    }
+                }
+            }
+            self.last_generated = Some(now);
+        } else {
+            if let Some(generated) = self.last_generated {
+                let into = now.saturating_duration_since(generated).as_secs_f64() * 1e3;
+                if (0.1..=150.0).contains(&into) {
+                    self.into_kept = Some((into, injected));
+                }
+            }
+            self.last_kept = Some(now);
+        }
+    }
+
+    fn drain_completed(&mut self, fence: &ID3D12Fence) {
+        // SAFETY: our fence.
+        let done = unsafe { fence.GetCompletedValue() };
+        let now = Instant::now();
+        while let Some(&(value, generated, injected)) = self.observe.front() {
+            if done < value {
+                break;
+            }
+            self.observe.pop_front();
+            self.completed(now, generated, injected);
+        }
+    }
+}
+
+/// The time the title's picture is shown at by the timer when midframe
+/// pacing waits to put it in and the title stalls before its frame gets
+/// there: a step after the generated one was made (`since + took`), the
+/// GPU otherwise sitting idle.
+fn midframe_safety_deadline(since: Instant, took: Duration, step: Duration) -> Instant {
+    since + took + step
+}
+
+/// `count` host lists went to the graphics queue (no submission lock
+/// held). With midframe pacing armed, once the next frame's lists pass the
+/// target the title's picture still waiting goes in behind them.
+pub(crate) fn graphics_submitted(host: &Host, count: usize) {
+    if !midframe_on(host) {
+        return;
+    }
+    let total = MIDFRAME_LISTS.fetch_add(count, Relaxed) + count;
+    let target = MIDFRAME_TARGET.load(Acquire);
+    if target == 0 || total < target {
+        return;
+    }
+    let mut presenting = held(&PRESENTING);
+    let Some(p) = presenting.as_mut() else {
+        MIDFRAME_TARGET.store(0, Release);
+        return;
+    };
+    // Again under the lock: a present or the pacer may have let it go.
+    let target = MIDFRAME_TARGET.load(Acquire);
+    if target == 0 || total < target {
+        return;
+    }
+    MIDFRAME_TARGET.store(0, Release);
+    if let Some((_, shown)) = p.waiting.pop_front() {
+        p.anchor = None;
+        let _zone = larp_tracy::zone!("frame generation: show a waiting picture midframe");
+        MIDFRAME_SHOWN.fetch_add(1, Relaxed);
+        let before = p.sent;
+        p.show(host, shown);
+        if p.sent > before {
+            p.mid.push_observe(p.sent, false, true);
+        }
+        drop(presenting);
+        WAITING.notify_one();
+    }
+}
+
+/// The title's pictures put in midframe, for the log.
+static MIDFRAME_SHOWN: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod midframe_tests {
+    use super::*;
+
+    #[test]
+    fn arms_only_at_2x_with_enough_lists() {
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(2, 1), 0, "tiny frames do not arm");
+        let mut mid = Midframe::new();
+        assert_eq!(mid.arm_for_next_frame(40, 1), 20);
+        assert_eq!(mid.arm_for_next_frame(40, 2), 0, "3x does not arm");
+    }
+
+    #[test]
+    fn the_split_moves_toward_even_steps() {
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+        // The title's picture lands 24 ms after the generated one and 8 ms
+        // before the next: put in too late, so the split moves earlier.
+        let mut mid = Midframe::new();
+        for i in 0..20 {
+            let t = 32 * i;
+            mid.completed(ms(t), true, false);
+            mid.completed(ms(t + 24), false, true);
+        }
+        assert!(mid.split < 0.45, "{}", mid.split);
+        // Too early: later.
+        let mut mid = Midframe::new();
+        for i in 0..20 {
+            let t = 32 * i;
+            mid.completed(ms(t), true, false);
+            mid.completed(ms(t + 8), false, true);
+        }
+        assert!(mid.split > 0.55, "{}", mid.split);
+        // Shown by the timer: the split stays.
+        let mut mid = Midframe::new();
+        for i in 0..20 {
+            let t = 32 * i;
+            mid.completed(ms(t), true, false);
+            mid.completed(ms(t + 8), false, false);
+        }
+        assert_eq!(mid.split, 0.50);
+    }
+
+    #[test]
+    fn the_switch_wins_both_ways() {
+        assert!(midframe_decide(None, true));
+        assert!(!midframe_decide(None, false));
+        assert!(midframe_decide(Some(true), false));
+        assert!(!midframe_decide(Some(false), true));
     }
 }
 
