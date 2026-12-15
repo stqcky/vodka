@@ -352,12 +352,15 @@ fn keep_copy(number: u64, (lease, list): Small) {
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 // Adapted from VGLALALA/vodka-rdna b6572d08, via iceboerg00/larp-amd
-// be97eb5 (GPL-3.0). Keep the extra ordering opt-in on other adapters.
-fn new_tiles_after_copies(amd: bool, setting: Option<&str>) -> bool {
+// be97eb5 (GPL-3.0). Keep the extra ordering opt-in on other adapters, and
+// under Wine: there (vkd3d-proton, RADV, a dedicated transfer queue) ordering
+// every new tile mapping behind the copy queue made stalls of about 500 ms
+// between the queues (PKMNPlatin/vodka-amd 90b51eb3).
+fn new_tiles_after_copies(amd: bool, wine: bool, setting: Option<&str>) -> bool {
     match setting.map(str::trim) {
         Some("0") => false,
         Some("1") => true,
-        _ => amd,
+        _ => amd && !wine,
     }
 }
 
@@ -366,18 +369,19 @@ mod tile_copy_tests {
     use super::new_tiles_after_copies;
 
     #[test]
-    fn new_mappings_default_to_copy_ordering_only_on_amd() {
+    fn new_mappings_default_to_copy_ordering_only_on_windows_amd() {
         for setting in [None, Some(""), Some("unknown")] {
-            assert!(new_tiles_after_copies(true, setting));
-            assert!(!new_tiles_after_copies(false, setting));
+            assert!(new_tiles_after_copies(true, false, setting));
+            assert!(!new_tiles_after_copies(true, true, setting));
+            assert!(!new_tiles_after_copies(false, false, setting));
         }
     }
 
     #[test]
     fn new_mappings_allow_explicit_copy_ordering_overrides() {
-        for amd in [false, true] {
-            assert!(!new_tiles_after_copies(amd, Some(" 0 ")));
-            assert!(new_tiles_after_copies(amd, Some(" 1 ")));
+        for (amd, wine) in [(false, false), (true, false), (true, true)] {
+            assert!(!new_tiles_after_copies(amd, wine, Some(" 0 ")));
+            assert!(new_tiles_after_copies(amd, wine, Some(" 1 ")));
         }
     }
 }
@@ -10874,7 +10878,7 @@ impl Host {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
             let setting = std::env::var("LARP_TILES_AFTER_COPIES").ok();
-            new_tiles_after_copies(self.is_amd(), setting.as_deref())
+            new_tiles_after_copies(self.is_amd(), on_wine(), setting.as_deref())
         })
     }
 
@@ -10885,8 +10889,9 @@ impl Host {
     /// flight ([`Host::behind_copies`], [`Host::graphics_send`]): a list
     /// that holds nothing of the tiles may still read or write them there.
     /// Even a new mapping can race a copy to another chunk of the same
-    /// resource (D3D12 message 1047). Order these on AMD by default, with
-    /// `LARP_TILES_AFTER_COPIES=0` or `1` overriding new mappings only.
+    /// resource (D3D12 message 1047). Order these on AMD by default, not
+    /// under Wine, with `LARP_TILES_AFTER_COPIES=0` or `1` overriding new
+    /// mappings only.
     /// Under the submission lock, publish prior copies before the graphics
     /// wait. Only after the mapping can a later copy wait on its tile fence.
     /// Every compute submission goes behind the send ([`Host::sends_signal`]).
