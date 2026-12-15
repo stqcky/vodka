@@ -386,6 +386,34 @@ mod tile_copy_tests {
     }
 }
 
+/// [`Host::copy_on_graphics`] by whether we run under Wine, whether the card's
+/// memory is mapped whole (GPU upload heaps), and `LARP_COPY_ON_GRAPHICS`.
+fn copy_on_graphics_wanted(wine: bool, card_mapped: bool, setting: Option<&str>) -> bool {
+    match setting.map(str::trim) {
+        Some("0" | "off" | "false") => false,
+        Some("1" | "on" | "true") => true,
+        _ => wine && card_mapped,
+    }
+}
+
+#[cfg(test)]
+mod copy_on_graphics_tests {
+    use super::copy_on_graphics_wanted;
+
+    #[test]
+    fn copies_go_on_graphics_by_default_only_under_wine_with_the_card_mapped() {
+        for setting in [None, Some(""), Some("unknown")] {
+            assert!(copy_on_graphics_wanted(true, true, setting));
+            assert!(!copy_on_graphics_wanted(true, false, setting));
+            assert!(!copy_on_graphics_wanted(false, true, setting));
+        }
+        for (wine, mapped) in [(false, false), (true, true)] {
+            assert!(!copy_on_graphics_wanted(wine, mapped, Some(" 0 ")));
+            assert!(copy_on_graphics_wanted(wine, mapped, Some("1")));
+        }
+    }
+}
+
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
 /// and of them those for which the copy queue had not reached them (a wait
@@ -4232,6 +4260,10 @@ impl HeapScatter {
     /// Under the submission lock. Preserve last-writer-wins across drains
     /// when the earlier one went to graphics and this one uses the copy queue.
     fn before_heap_copy(&self, host: &Host) {
+        // On the graphics queue too ([`Host::copy_on_graphics`]): behind it.
+        if host.copy_on_graphics() {
+            return;
+        }
         let value = self.sent.load(Ordering::Relaxed);
         if value <= self.waited.load(Ordering::Relaxed) {
             return;
@@ -8617,6 +8649,29 @@ impl Host {
         true
     }
 
+    /// `LARP_COPY_ON_GRAPHICS`: [`Host::copy_send`]'s uploads go on the
+    /// graphics queue instead of the copy queue (SDMA), so the graphics
+    /// queue no longer waits for the copy queue's fence before each
+    /// submission. On by default under Wine where the card's memory is
+    /// mapped whole (a large BAR); `0` or `1` decides. Adapted from
+    /// PKMNPlatin/vodka-amd 9e02b030 (GPL-3.0), which measured 2-4 fps more
+    /// and steadier frame times on an RX 6900 XT under RADV; here every copy
+    /// goes out at once in its own list, behind the compute queue's flights,
+    /// as the layer's other sends on graphics do. Read once.
+    fn copy_on_graphics(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let setting = std::env::var("LARP_COPY_ON_GRAPHICS").ok();
+            let on = copy_on_graphics_wanted(on_wine(), self.card_mapped_supported(), setting.as_deref());
+            tracing::info!(
+                on,
+                "copy uploads: on the {} queue (LARP_COPY_ON_GRAPHICS=0 or 1 decides)",
+                if on { "graphics" } else { "copy" }
+            );
+            on
+        })
+    }
+
     /// A list of the copy queue's for [`Host::copy_send`], open on one of
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
@@ -8662,6 +8717,49 @@ impl Host {
         if plan.is_empty() {
             return;
         }
+        if self.copy_on_graphics() {
+            // As a copy-queue list would be: sent now, ahead of every list
+            // of this submission (those batched for it included), and behind
+            // every compute flight in the air, as the layer's other sends on
+            // graphics are ([`Host::graphics_send`]).
+            let Some((lease, list)) = self.small_list() else {
+                fail(format_args!("no list for copy uploads on the graphics queue"));
+            };
+            self.graphics_send(crate::queues::SEND_COPIES, |_| true);
+            let mut counts = [0; 2 * COPY_CLASSES];
+            // SAFETY: the list's last submission finished; the caller keeps the
+            // source and destination buffers alive until this one finishes.
+            let sent = unsafe {
+                crate::submitzones::host(|| -> windows::core::Result<()> {
+                    crate::cardzones::layer(&list, true, "layer: copy uploads");
+                    plan.emit(upload, |index, at, offset, len| {
+                        let copy = &copies[index];
+                        list.CopyBufferRegion(copy.to.borrow(), at, copy.from.borrow(), offset, len);
+                        counts[2 * copy.class as usize] += 1;
+                        counts[2 * copy.class as usize + 1] += len;
+                    });
+                    crate::cardzones::layer_close(&list);
+                    list.Close()?;
+                    crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
+                    Ok(())
+                })
+            };
+            if let Err(e) = sent {
+                fail(format_args!("copies could not be sent on the graphics queue ({e})"));
+            }
+            self.card_sent(crate::queues::GRAPHICS);
+            keep_small(number, (lease, list), Vec::new());
+            for (counter, count) in COPY_COUNTS.iter().zip(counts) {
+                if count != 0 {
+                    counter.fetch_add(count, Ordering::Relaxed);
+                }
+            }
+            COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+            // The compute queue goes behind them through the same fence,
+            // signalled on graphics ([`Host::signal_copies`]).
+            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            return;
+        }
         let Some((lease, list)) = self.copy_list() else {
             fail(format_args!("no list for the copy queue"));
         };
@@ -8701,8 +8799,10 @@ impl Host {
     fn signal_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
+            // On the queue the copies went to ([`Host::copy_on_graphics`]).
+            let queue = if self.copy_on_graphics() { &self.queues[crate::queues::GRAPHICS] } else { &self.copy_queue };
             // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+            if let Err(e) = unsafe { queue.Signal(&self.copy_fence, value) } {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
@@ -8720,6 +8820,10 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        // The graphics queue runs the copies itself, in order.
+        if queue == crate::queues::GRAPHICS && self.copy_on_graphics() {
+            return;
+        }
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -10931,6 +11035,11 @@ impl Host {
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
     fn copies_behind_tiles(&self) {
+        // The copies go on the graphics queue, behind the mappings already
+        // ([`Host::copy_on_graphics`]).
+        if self.copy_on_graphics() {
+            return;
+        }
         let value = self.tiles_sent.load(Ordering::Relaxed);
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
             return;
@@ -17099,7 +17208,12 @@ impl Host {
                     size_of_val(&options) as u32,
                 )
             };
-            asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+            let supported = asked.is_ok() && options.GPUUploadHeapSupported.as_bool();
+            tracing::info!(
+                supported,
+                "host: card memory the CPU writes directly (GPU upload heaps; LARP_HEAP_DIRECT, LARP_OBJECT_DIRECT)"
+            );
+            supported
         })
     }
 
