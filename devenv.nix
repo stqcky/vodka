@@ -48,10 +48,22 @@
     # components; installed once, then left alone.
     channel=$(sed -n 's/^channel = "\([^"]*\)".*/\1/p' "$DEVENV_ROOT/rust-toolchain.toml")
     target=x86_64-pc-windows-msvc
+    # Nixpkgs' rustup patches the toolchains it installs: their linker script
+    # (gcc-ld/ld.lld) calls a helper in that rustup's store path. Once that
+    # rustup is updated away or garbage-collected, every link fails with
+    # "ld-wrapper.sh: No such file or directory", so install it again.
+    ld_lld="$(rustup run "$channel" rustc --print sysroot 2>/dev/null)/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld"
+    if [ "$(head -c 2 "$ld_lld" 2>/dev/null)" = '#!' ]; then
+      helper=$(grep -o '/nix/store/[^"[:space:]]*' "$ld_lld" | head -n 1)
+      if [ -n "$helper" ] && [ ! -e "$helper" ]; then
+        echo "Rust $channel calls a rustup that is no longer installed ($helper); installing it again"
+        rustup toolchain uninstall "$channel"
+      fi
+    fi
     if ! rustup target list --installed --toolchain "$channel" 2>/dev/null | grep -Fxq "$target"; then
       echo "Installing Rust $channel with the $target target"
       rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy --target "$target"
     fi
-    unset channel target
+    unset channel target ld_lld helper
   '';
 }
