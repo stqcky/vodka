@@ -19,10 +19,18 @@
 //! thread that needs one. The lists the card may still run hold their
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
+//!
+//! `LARP_ALLOCATOR_RESETS=<n>`: an allocator is destroyed at its n-th reset
+//! instead of being kept, and the free ones are taken oldest first so that
+//! idle ones come round to it too. vkd3d-proton resets an allocator's
+//! command pool without releasing its memory, so each allocator keeps the
+//! most it ever recorded, and only destroying one gives that back. Under
+//! `RADV_PERFTEST=nosam` that memory is the PC's (GTT), and over a long
+//! session it grew by gigabytes. Unset or `0` keeps every allocator.
 
 use std::cell::RefCell;
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
+    AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::sync::{Arc, Mutex};
@@ -46,6 +54,8 @@ struct Pooled {
     /// An exclusive native recording. Check busy allocators without
     /// acquiring their lease-state locks.
     recording: AtomicBool,
+    /// Times it was reset, for [`retire_after`].
+    resets: AtomicU32,
     state: Mutex<State>,
 }
 
@@ -115,6 +125,13 @@ static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
+    let limit = retire_after();
+    if limit != 0 && pooled.resets.fetch_add(1, Relaxed) + 1 >= limit {
+        // Its last holder lets go of it after this: the host destroys its
+        // command pool, and the memory it grew to goes back.
+        COUNTS[RETIRED].fetch_add(1, Relaxed);
+        return;
+    }
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
@@ -139,7 +156,18 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::drain_preserving_capacity;
+    use super::{drain_preserving_capacity, retire_setting};
+
+    #[test]
+    fn allocators_are_kept_unless_a_reset_count_is_given() {
+        for unset in [None, Some(""), Some("0"), Some(" 0 "), Some("off"), Some("-5")] {
+            assert_eq!(retire_setting(unset), 0, "{unset:?}");
+        }
+        assert_eq!(retire_setting(Some("1000")), 1000);
+        assert_eq!(retire_setting(Some(" 250 ")), 250);
+        // A floor, so a typo can't make one per list.
+        assert_eq!(retire_setting(Some("1")), 16);
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -240,7 +268,13 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let kept = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let free = &mut free[kind];
+        // Oldest first when allocators are retired, so that none stays idle
+        // at the bottom with the memory it once grew to.
+        if retire_after() != 0 && !free.is_empty() { Some(free.remove(0)) } else { free.pop() }
+    };
     let pooled = match kept {
         Some(p) => p,
         None => {
@@ -251,7 +285,13 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, recording: AtomicBool::new(false), state: Mutex::default() })
+            Arc::new(Pooled {
+                allocator,
+                kind,
+                recording: AtomicBool::new(false),
+                resets: AtomicU32::new(0),
+                state: Mutex::default(),
+            })
         }
     };
     lock(&pooled).taken = taken;
@@ -287,11 +327,35 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const RETIRED: usize = 5;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
 /// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// `LARP_ALLOCATOR_RESETS` read: the reset at which an allocator is
+/// destroyed, or 0 to keep it.
+fn retire_setting(setting: Option<&str>) -> u32 {
+    setting.and_then(|s| s.trim().parse::<u32>().ok()).map_or(0, |n| if n == 0 { 0 } else { n.max(16) })
+}
+
+/// The reset at which an allocator is destroyed ([`free`]), 0 to keep them
+/// all. Read once.
+fn retire_after() -> u32 {
+    static AFTER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let after = retire_setting(std::env::var("LARP_ALLOCATOR_RESETS").ok().as_deref());
+        if after != 0 {
+            tracing::info!(
+                after,
+                "command allocators: each destroyed at this reset, so the driver gives back what it grew to \
+                 (LARP_ALLOCATOR_RESETS)"
+            );
+        }
+        after
+    })
+}
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
@@ -315,7 +379,8 @@ pub(crate) fn sent_untouched() {
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
-    let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
+    let [used, reset, lists, skipped, retired] =
+        [USED, RESET, LISTS, SKIPPED, RETIRED].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
@@ -325,12 +390,13 @@ pub(crate) fn log(frames: f64) {
     #[cfg(not(feature = "diagnostics"))]
     let untouched = "";
     tracing::debug!(
-        "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+        "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset, \
+         {:.2} destroyed (LARP_ALLOCATOR_RESETS); {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
+        retired as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
         skipped as f64 / frames,
     );

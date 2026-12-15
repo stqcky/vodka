@@ -181,6 +181,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ASYNC_COMPUTE",
     "LARP_HEAP_DIRECT",
     "LARP_OBJECT_DIRECT",
+    "LARP_COPY_ON_GRAPHICS",
+    "LARP_ALLOCATOR_RESETS",
     "LARP_BARRIER_MERGE",
     "LARP_TRANSITION_RUNS",
     "LARP_COALESCE_LIST_BARRIERS",
@@ -967,6 +969,7 @@ mod tests {
             "LARP_LIGHTING_SPLIT", "LARP_LIGHTING_SPLIT_3WAY", "LARP_LIGHTING_SPLIT_4WAY",
             "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
             "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST",
+            "LARP_COPY_ON_GRAPHICS", "LARP_ALLOCATOR_RESETS",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));
