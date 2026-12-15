@@ -77,7 +77,7 @@
 //! this notice with the file.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 use std::time::{Duration, Instant};
 
 use larp_loader::callhook::{self, Regs};
@@ -189,6 +189,53 @@ const PLACED_DIFFERS: u8 = 3;
 static SAVES: AtomicU64 = AtomicU64::new(0);
 
 static STATE: Mutex<State> = Mutex::new(State::new());
+
+/// A routine to run each time the title's weather update returns
+/// ([`after_update`]), as a `unsafe fn()`, and the stub the update returns
+/// through to reach it; 0 for none.
+static AFTER: AtomicUsize = AtomicUsize::new(0);
+static AFTER_STUB: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// The return addresses of the weather updates under way on this thread.
+    static RETURNS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether the hook on the title's weather update is placed (the option
+/// was on at start, for build 1.0.2.1).
+pub fn hooked() -> bool {
+    PLACED.load(Relaxed) == PLACED_YES
+}
+
+/// Runs `after` on the update's thread each time the title's weather update
+/// returns, through this module's hook on the update's entry: another hook
+/// there would find the update's first bytes changed. For upstream's rain
+/// fix (`apps/larp` `rain.rs`), which works on what the update left. Only
+/// while [`hooked`]; one routine, set before the title runs.
+///
+/// # Safety
+/// `after` may run on the title's weather thread right after its update; no
+/// title thread runs yet.
+pub unsafe fn after_update(after: unsafe fn()) -> Result<(), String> {
+    if !hooked() {
+        return Err("the weather update is not hooked".to_owned());
+    }
+    let stub = callhook::after_stub(update_returned).map_err(|e| format!("no return stub: {e}"))?;
+    AFTER_STUB.store(stub, Relaxed);
+    AFTER.store(after as usize, Release);
+    Ok(())
+}
+
+unsafe extern "C" fn update_returned(_rax: u64, slot: *mut u64) {
+    let Some(ret) = RETURNS.with(|r| r.borrow_mut().pop()) else {
+        crate::abort_lost_return("weather update");
+    };
+    // SAFETY: the stub's return-address slot.
+    unsafe { *slot = ret };
+    // SAFETY: set by `after_update` from an `unsafe fn()`, before this
+    // return was taken; its caller promised it may run here.
+    unsafe { std::mem::transmute::<usize, unsafe fn()>(AFTER.load(Acquire))() };
+}
 
 /// The option's value as the run starts (`crate::settings`: the file, or
 /// `LARP_WEATHER_FIX`, which wins); `None` is its default. The hook is
@@ -698,7 +745,13 @@ unsafe fn at<T: Copy>(rva: usize) -> T {
     unsafe { std::ptr::read_volatile((BASE.load(Relaxed) + rva) as *const T) }
 }
 
-unsafe extern "C" fn on_update(_regs: *mut Regs) {
+unsafe extern "C" fn on_update(regs: *mut Regs) {
+    if AFTER.load(Acquire) != 0 {
+        // SAFETY: `callhook`'s saved registers and return slot.
+        let regs = unsafe { &mut *regs };
+        RETURNS.with(|r| r.borrow_mut().push(regs.ret));
+        regs.ret = AFTER_STUB.load(Relaxed) as u64;
+    }
     if !on() {
         return;
     }

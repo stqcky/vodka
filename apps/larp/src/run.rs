@@ -319,6 +319,9 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) }
         .map_err(anyhow::Error::msg)?;
+    // Missing free-roam rain (`rain_fix`, build 1.0.2.1 only), through the weather fix's hook
+    // when that one is placed (both would hook the same update).
+    crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, larp_hle::weather::hooked());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
