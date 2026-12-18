@@ -1424,9 +1424,10 @@ struct Cadence {
     interval: Option<Duration>,
     kept: Option<Instant>,
     paired: bool,
-    /// The last real picture was put in midframe ([`graphics_submitted`]):
-    /// the card, not the CPU's times, keeps it apart from the generated
-    /// ones, so the spacing below is not checked against when it was sent.
+    /// The last real picture was armed for midframe pacing
+    /// ([`graphics_submitted`]): the card, not the CPU's times, keeps it
+    /// apart from the generated ones, so the spacing below is not checked
+    /// against when it was sent.
     midframe: bool,
 }
 
@@ -1779,6 +1780,7 @@ impl Presenting {
     fn real_only(&mut self, host: &Host, reason: &'static str) -> bool {
         tracing::trace!(reason, "FSR real frame only");
         self.cut();
+        self.cadence.midframe = false;
         if let Some(at) = self.cadence.earliest_real() {
             wait_for_picture(at);
         }
@@ -1789,7 +1791,6 @@ impl Presenting {
         match deliver_kept(paired, || self.show(host, Shown::Kept)) {
             Show::Called { entered, hr, .. } => {
                 self.cadence.kept = Some(entered);
-                self.cadence.midframe = false;
                 self.cadence.paired = paired && hr == 0;
                 self.kept_failures = if hr < 0 { self.kept_failures.saturating_add(1) } else { 0 };
                 if self.kept_failures >= FAILURES_TO_GIVE_UP {
@@ -1816,7 +1817,12 @@ impl Presenting {
     // Both claimants hold PRESENTING through the deadline and DXGI call.
     fn catch_up(&mut self, host: &Host) -> bool {
         // Armed, midframe pacing would have put it in with the frame's
-        // work, which is now sent: shown at once, as the timer's would be.
+        // work, which is now sent (the frame had fewer lists than the
+        // target): shown at once, ahead of this frame's generated picture on
+        // the graphics queue, which is still shown. Upstream's catch-up
+        // drops that one instead; with midframe pacing that left out 2.5% of
+        // the generated pictures in a prologue run (none before), as gaps of
+        // a whole frame.
         let armed = MIDFRAME_TARGET.swap(0, Release) != 0;
         self.anchor = None;
         let Some(due) = self.waiting else { return false };
@@ -1826,9 +1832,9 @@ impl Presenting {
             wait_for_picture(due);
         }
         LATE.fetch_add(1, Relaxed);
-        tracing::trace!(?due, wake = ?Instant::now(), "FSR kept picture claimed by title");
+        tracing::trace!(?due, wake = ?Instant::now(), armed, "FSR kept picture claimed by title");
         self.kept(host, true);
-        true
+        !armed
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -2161,6 +2167,7 @@ pub(crate) fn present(
             wait_for_picture(at);
         }
         p.cadence.paired = false;
+        p.cadence.midframe = false;
         false
     };
     if plain {
@@ -2415,7 +2422,12 @@ pub(crate) fn present(
     // lists (`graphics_submitted`).
     if midframe_on(host) {
         let target = p.mid.arm_for_next_frame(mid_lists, each);
-        MIDFRAME_TARGET.store(if p.sent > before { target } else { 0 }, Release);
+        let armed = p.sent > before && target != 0;
+        MIDFRAME_TARGET.store(if armed { target } else { 0 }, Release);
+        // However it is shown (midframe, its fallback timer or the next
+        // present), the card's queue, not its CPU time, keeps it apart
+        // from the next generated picture.
+        p.cadence.midframe = armed;
     }
     p.anchor = match first {
         Show::Called { entered, .. } if pace_from_made(host) && p.sent > before => Some((p.sent, entered)),
@@ -3525,9 +3537,7 @@ pub(crate) fn graphics_submitted(host: &Host, count: usize) {
         MIDFRAME_SHOWN.fetch_add(1, Relaxed);
         p.reap();
         p.mid.injecting = true;
-        if p.kept(host, true) {
-            p.cadence.midframe = true;
-        }
+        p.kept(host, true);
         p.mid.injecting = false;
         drop(presenting);
         WAITING.notify_one();
