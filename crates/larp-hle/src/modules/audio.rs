@@ -494,27 +494,6 @@ pub(crate) fn on_wine() -> bool {
     *WINE.get_or_init(|| crate::host::function("ntdll.dll", "wine_get_version").is_some())
 }
 
-/// Requests time-critical priority and MMCSS Pro Audio for the calling thread.
-fn raise_for_audio() {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
-    };
-
-    // SAFETY: the pseudo-handle refers to the calling thread.
-    let critical = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0 };
-    let mmcss = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW").is_some_and(|address| {
-        type SetCharacteristics = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
-        // SAFETY: the resolved System32 export has this signature. The class
-        // name is NUL-terminated and the registration lasts for this thread.
-        unsafe {
-            let set: SetCharacteristics = std::mem::transmute(address);
-            let mut index = 0;
-            !set(windows_sys::w!("Pro Audio"), &mut index).is_null()
-        }
-    });
-    tracing::info!(critical, mmcss, "XMA decoder thread priority");
-}
-
 type VoiceBuffers = (VecDeque<i16>, Vec<i16>, Vec<u8>);
 
 /// Scratch for each context, made before the mixer starts using the voices.
@@ -837,7 +816,10 @@ impl Xma {
         // TEMPORARY (phone audio): a voice that decoded bad frames or wrote nothing but zeros.
         {
             static SAID: AtomicU32 = AtomicU32::new(0);
-            if (t.bad_frames > 0 || peak == 0) && SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+            if tracing::enabled!(tracing::Level::DEBUG)
+                && (t.bad_frames > 0 || peak == 0)
+                && SAID.fetch_add(1, Ordering::Relaxed) < 200
+            {
                 tracing::debug!(
                     index,
                     ms = t.since.elapsed().as_millis(),
@@ -1090,10 +1072,10 @@ fn fill_block(context: Context, out: &mut Out, writer: Writer) -> Option<u32> {
         return None;
     }
     let write = context.field(0, 27, 5) % size;
-    let mut samples = [0i16; SAMPLES_PER_BLOCK];
-    for (to, &sample) in samples.iter_mut().zip(&out.pcm) {
-        *to = sample.to_le();
-    }
+    let (front, back) = out.pcm.as_slices();
+    let front = &front[..front.len().min(SAMPLES_PER_BLOCK)];
+    let back = &back[..back.len().min(SAMPLES_PER_BLOCK - front.len())];
+    let count = front.len() + back.len();
     // Do not wait behind a decoder on the title's mixer thread: the samples
     // stay queued, and the decoder this read wakes writes them.
     let heap = match writer {
@@ -1103,19 +1085,40 @@ fn fill_block(context: Context, out: &mut Out, writer: Writer) -> Option<u32> {
     // Check the entire ring against its original allocation. A later block
     // must never land in a different allocation even if it is adjacent.
     heap.with_writable(context.get(7), size as usize * BLOCK_BYTES, writer, |ring| {
-        // SAFETY: write < size, the whole ring is mapped and protected from
-        // pins and writes, and the title reads only after publication.
+        // SAFETY: write < size and the entire ring is mapped and protected
+        // from pins and writes. The two private slices total at most one
+        // block. Only an ended voice can have a short final block.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                samples.as_ptr().cast::<u8>(),
-                ring.add(write as usize * BLOCK_BYTES),
-                BLOCK_BYTES,
-            );
+            let dst = ring.add(write as usize * BLOCK_BYTES);
+            #[cfg(target_endian = "little")]
+            {
+                std::ptr::copy_nonoverlapping(front.as_ptr().cast::<u8>(), dst, size_of_val(front));
+                if !back.is_empty() {
+                    std::ptr::copy_nonoverlapping(
+                        back.as_ptr().cast::<u8>(),
+                        dst.add(size_of_val(front)),
+                        size_of_val(back),
+                    );
+                }
+            }
+            #[cfg(target_endian = "big")]
+            for (i, &sample) in front.iter().chain(back).enumerate() {
+                dst.add(i * 2).cast::<i16>().write_unaligned(sample.to_le());
+            }
+            if count < SAMPLES_PER_BLOCK {
+                dst.add(count * 2).write_bytes(0, BLOCK_BYTES - count * 2);
+            }
         }
     })?;
     drop(heap);
-    let taken = out.pcm.len().min(SAMPLES_PER_BLOCK);
-    out.peak = out.pcm.drain(..taken).fold(out.peak, |peak, sample| peak.max(sample.saturating_abs()));
+    if cfg!(any(test, feature = "diagnostics")) || tracing::enabled!(tracing::Level::DEBUG) {
+        for &sample in front.iter().chain(back) {
+            out.peak = out.peak.max(sample.saturating_abs());
+        }
+    }
+    // Draining a VecDeque prefix advances its head without moving the
+    // remaining PCM. Commit only after the guest write succeeded.
+    out.pcm.drain(..count);
     out.produced += SAMPLES_PER_BLOCK / context.channels();
     Some(advance_block(write, 1, size))
 }
@@ -1276,10 +1279,11 @@ fn wake_decoder_slot(index: u32) {
                 .name(format!("larp XMA decoder {worker}"))
                 .spawn(move || {
                     let workers = DECODERS.wait().len();
-                    super::placement::console_float_mode();
-                    if tuning().priority {
-                        raise_for_audio();
-                    }
+                    use windows_sys::Win32::System::Threading::THREAD_PRIORITY_TIME_CRITICAL;
+                    // LARP_AUDIO_PRIORITY controls both priority and Pro Audio for XMA.
+                    let enabled = tuning().priority;
+                    let priority = enabled.then_some(THREAD_PRIORITY_TIME_CRITICAL);
+                    let _audio = super::placement::audio_thread(priority, "XMA", enabled);
                     let stats = worker == 0
                         && !std::env::var("LARP_AUDIO_STATS").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
                     let mut said = Instant::now();
@@ -1671,6 +1675,52 @@ mod tests {
         assert!(!step_tuned(0, context, &mut voice, &slot, &tuning));
         assert!(voice.dry_since.is_some());
         assert_eq!(context.field(2, 26, 5), INPUT_INVALID);
+        heap_free(ptr);
+    }
+
+    #[test]
+    fn wrapped_pcm_blocks_match_vec_drain_through_reuse_and_padded_tails() {
+        let (ptr, apu) = heap_alloc(BLOCK_BYTES * 3, 256).unwrap();
+        let mut words = [0; 16];
+        words[7] = apu;
+        let context = Context(words.as_mut_ptr());
+        context.set_field(0, 22, 5, 3);
+        context.set_field(1, 31, 1, 1);
+        let mut out = Out { pcm: VecDeque::with_capacity(271), ..Out::default() };
+        let mut reference = Vec::new();
+        let mut wrapped = false;
+        let mut write = 0;
+        for step in 0..100 {
+            if step == 50 {
+                out = Out { pcm: std::mem::take(&mut out.pcm), ..Out::default() };
+                out.pcm.clear();
+                reference.clear();
+            }
+            let n = if reference.is_empty() { 181 } else { SAMPLES_PER_BLOCK };
+            let samples = (0..n).map(|i| ((step * 257 + i) as i16).wrapping_mul(193));
+            out.pcm.extend(samples.clone());
+            reference.extend(samples);
+            wrapped |= out.pcm.as_slices().0.len() < SAMPLES_PER_BLOCK;
+            out.ended = step % 17 == 16;
+            while reference.len() >= SAMPLES_PER_BLOCK || (out.ended && !reference.is_empty()) {
+                context.set_field(0, 27, 5, write);
+                let next = fill_block(context, &mut out, Writer::Decoder).unwrap();
+                assert_eq!(next, (write + 1) % 3);
+                let mut expected = [0; BLOCK_BYTES];
+                let count = reference.len().min(SAMPLES_PER_BLOCK);
+                for (dst, sample) in expected.chunks_exact_mut(2).zip(reference.drain(..count)) {
+                    dst.copy_from_slice(&sample.to_le_bytes());
+                }
+                // SAFETY: the test owns the three blocks and the write finished.
+                let actual = unsafe {
+                    std::slice::from_raw_parts(ptr.add(write as usize * BLOCK_BYTES), BLOCK_BYTES)
+                };
+                assert_eq!(actual, expected);
+                assert_eq!(out.pcm, reference);
+                write = next;
+            }
+        }
+        assert!(wrapped);
         heap_free(ptr);
     }
 
