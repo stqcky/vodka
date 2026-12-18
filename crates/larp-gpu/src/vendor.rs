@@ -1168,6 +1168,10 @@ mod tests {
             ("host.rs", "rdna2 = policy.family == crate::vendor::GpuFamily::Rdna2,"),
             ("host.rs", "&& !on_wine()"),
             ("host.rs", "pub(crate) fn on_wine() -> bool {"),
+            // juice-vodka 9bbf756b: Wine's own costs, not a vendor's.
+            ("host.rs", "if !on_wine() {"),
+            ("frame.rs", "if crate::host::on_wine() { WINE_SPIN_MARGIN } else { SPIN_MARGIN }"),
+            ("list/thin.rs", "None if crate::host::on_wine() => PriorityMode::Normal,"),
             (
                 "host.rs",
                 "!ntdll.is_null() && GetProcAddress(ntdll, c\"wine_get_version\".as_ptr().cast()).is_some()",

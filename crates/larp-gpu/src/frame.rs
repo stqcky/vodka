@@ -30,24 +30,45 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60 FPS cap
 /// frame pacing.
 const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+/// The spin tail under Wine: [`crate::host::short_sleep`] is an in-process
+/// `NtDelayExecution` there and overshoots by tens of microseconds, so a
+/// 1.5 ms spin would burn about a tenth of a core per frame at a 60 cap.
+/// From dzeliks/juice-vodka 9bbf756b (open upstream PR #2727 by joaximo).
+const WINE_SPIN_MARGIN: Duration = Duration::from_micros(250);
+
+/// The spin tail for this host (`LARP_FRAME_SPIN_US` overrides it, up to 5 ms).
+fn spin_margin() -> Duration {
+    static MARGIN: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *MARGIN.get_or_init(|| {
+        if let Some(us) = std::env::var("LARP_FRAME_SPIN_US").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            return Duration::from_micros(us.min(5_000));
+        }
+        if crate::host::on_wine() { WINE_SPIN_MARGIN } else { SPIN_MARGIN }
+    })
+}
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
-/// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
-fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
+/// `margin` before the deadline and spins the remaining tail.
+fn sleep_spin_split(wait: Duration, margin: Duration) -> (Duration, Duration) {
     if wait.is_zero() {
         return (Duration::ZERO, Duration::ZERO);
     }
-    if wait > SPIN_MARGIN {
-        (wait - SPIN_MARGIN, SPIN_MARGIN)
+    if wait > margin {
+        (wait - margin, margin)
     } else {
         (Duration::ZERO, wait)
     }
 }
 
 /// Measure actual blocking against the original target, including coarse overshoot.
-fn wait_until(deadline: Instant, mut now: impl FnMut() -> Instant, sleep: impl FnOnce(Duration)) -> (Duration, Duration) {
+fn wait_until(
+    deadline: Instant,
+    margin: Duration,
+    mut now: impl FnMut() -> Instant,
+    sleep: impl FnOnce(Duration),
+) -> (Duration, Duration) {
     let began = now();
-    let (coarse, _) = sleep_spin_split(deadline.saturating_duration_since(began));
+    let (coarse, _) = sleep_spin_split(deadline.saturating_duration_since(began), margin);
     if !coarse.is_zero() {
         sleep(coarse);
     }
@@ -297,7 +318,7 @@ pub(crate) extern "system" fn wait(
     };
     let (blocked, _late) = if even || !planned.is_zero() {
         match deadline {
-            Some(deadline) => wait_until(deadline, Instant::now, std::thread::sleep),
+            Some(deadline) => wait_until(deadline, spin_margin(), Instant::now, crate::host::short_sleep),
             None => {
                 hr = TIMEOUT;
                 (Duration::ZERO, Duration::ZERO)
@@ -394,7 +415,7 @@ mod tests {
             let p = plan(us(8000), us(16000), 0, 0, us(limit), false).unwrap();
             assert_eq!(p.hr, hr);
             let now = std::cell::Cell::new(epoch + us(8000 + delay));
-            let (actual, late) = wait_until(epoch + p.target, || {
+            let (actual, late) = wait_until(epoch + p.target, SPIN_MARGIN, || {
                 let t = now.get();
                 now.set(t + us(1));
                 t
@@ -403,7 +424,7 @@ mod tests {
             assert_eq!(late, us(delay).saturating_sub(p.planned));
         }
         let time = std::cell::Cell::new(epoch);
-        assert_eq!(wait_until(epoch + us(8000), || time.get(), |d| time.set(epoch + d + us(2000))),
+        assert_eq!(wait_until(epoch + us(8000), SPIN_MARGIN, || time.get(), |d| time.set(epoch + d + us(2000))),
             (us(8500), us(500)));
     }
 
@@ -440,22 +461,33 @@ mod tests {
     }
 
     #[test]
+    fn short_sleep_never_ends_early() {
+        for wait in [Duration::from_micros(300), Duration::from_millis(2), Duration::from_millis(5)] {
+            let start = Instant::now();
+            crate::host::short_sleep(wait);
+            let took = start.elapsed();
+            assert!(took >= wait, "{wait:?} took {took:?}");
+            assert!(took < wait + Duration::from_millis(50), "{wait:?} took {took:?}");
+        }
+    }
+
+    #[test]
     fn sleep_spin_split_keeps_zero_overhead_and_caps_spin_tail_at_1500us() {
-        assert_eq!(sleep_spin_split(Duration::ZERO), (Duration::ZERO, Duration::ZERO));
+        assert_eq!(sleep_spin_split(Duration::ZERO, SPIN_MARGIN), (Duration::ZERO, Duration::ZERO));
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(500)),
+            sleep_spin_split(Duration::from_micros(500), SPIN_MARGIN),
             (Duration::ZERO, Duration::from_micros(500))
         );
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(1500)),
+            sleep_spin_split(Duration::from_micros(1500), SPIN_MARGIN),
             (Duration::ZERO, Duration::from_micros(1500))
         );
         assert_eq!(
-            sleep_spin_split(Duration::from_micros(1501)),
+            sleep_spin_split(Duration::from_micros(1501), SPIN_MARGIN),
             (Duration::from_micros(1), Duration::from_micros(1500))
         );
         assert_eq!(
-            sleep_spin_split(SIXTIETH),
+            sleep_spin_split(SIXTIETH, SPIN_MARGIN),
             (Duration::from_micros(16_667 - 1500), Duration::from_micros(1500))
         );
 
